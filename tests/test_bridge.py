@@ -267,6 +267,34 @@ class SessionBridgeUnitTests(unittest.TestCase):
         self.assertTrue(pushed["ok"])
         self.assertEqual(pushed["result"]["id"], "h-202")
 
+    def test_schema_user_version_and_future_version_guard(self):
+        from bridge.store import SCHEMA_VERSION
+
+        self.bridge.register_session("ver-1", harness="codex", role="dev", now=1000)
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            self.assertEqual(version, SCHEMA_VERSION)
+            conn.execute("PRAGMA user_version = 0")
+            conn.commit()
+        finally:
+            conn.close()
+
+        sessions = self.bridge.list_sessions(now=1500)
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(sessions[0]["session_id"], "ver-1")
+
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
+            conn.commit()
+        finally:
+            conn.close()
+
+        with self.assertRaises(BridgeError):
+            self.bridge.list_sessions(now=1600)
+
 
 class SessionBridgeCliTests(unittest.TestCase):
     def test_cli_end_to_end(self):

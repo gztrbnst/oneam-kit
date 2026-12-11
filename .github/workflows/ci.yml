@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Verify installer on isolated HOME
+        run: |
+          TMP_HOME="$(mktemp -d)"
+          trap 'rm -rf "$TMP_HOME"' EXIT
+          HOME="$TMP_HOME" ./install.sh --target antigravity --all --rails --init-vault "$TMP_HOME/vault"
+          HOME="$TMP_HOME" ./install.sh --target codex --all
+          HOME="$TMP_HOME" python3 skills/memory/oneam-lint/scripts/lint_vault.py --scope all --json
+
+      - name: Verify installer no-symlink fallback
+        run: |
+          TMP_HOME="$(mktemp -d)"
+          trap 'rm -rf "$TMP_HOME"' EXIT
+          HOME="$TMP_HOME" ONEAM_INSTALL_NO_SYMLINKS=1 ./install.sh --target antigravity --all --rails --init-vault "$TMP_HOME/vault"
+          test -f "$TMP_HOME/.local/bin/oneam"
+          test ! -L "$TMP_HOME/.local/bin/oneam"
+          test -f "$TMP_HOME/.gemini/config/plugins/oneam/skills/oneam-lint/SKILL.md"
+          test ! -L "$TMP_HOME/.gemini/config/plugins/oneam/skills/oneam-lint"
+          test -f "$TMP_HOME/.config/oneam/git-hooks/pre-commit"
+          test ! -L "$TMP_HOME/.config/oneam/git-hooks/pre-commit"

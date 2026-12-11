@@ -93,19 +93,50 @@ class RailsChecksUnitTests(unittest.TestCase):
 
     def test_diff_secrets(self):
         fake_gh = "ghp_" + "A" * 24
+        fake_pat = "github_pat_" + "B" * 24
+        fake_ant = "sk-ant-" + "C" * 24
         fake_aws = "AKIA" + "0123456789ABCDEF"
         diff = "\n".join([
             "diff --git a/config.py b/config.py",
-            "@@ -0,0 +1,3 @@",
+            "@@ -0,0 +1,5 @@",
             f"+TOKEN = '{fake_gh}'",
+            f"+PAT = '{fake_pat}'",
+            f"+ANT = '{fake_ant}'",
             f"+AWS = '{fake_aws}'",
             "+KEY = '-----BEGIN OPENSSH PRIVATE KEY-----'",
         ])
         hits = check_diff_secrets(diff)
-        self.assertEqual(len(hits), 3)
+        self.assertEqual(len(hits), 5)
         for hit in hits:
             self.assertNotIn(fake_gh, hit)
+            self.assertNotIn(fake_pat, hit)
+            self.assertNotIn(fake_ant, hit)
             self.assertNotIn(fake_aws, hit)
+
+    def test_secret_detectors_in_sync(self):
+        import importlib.util
+        from kanban.pii import check_pii
+
+        lint_path = REPO / "skills/memory/oneam-lint/scripts/lint_vault.py"
+        spec = importlib.util.spec_from_file_location("oneam_lint_vault_test", lint_path)
+        assert spec and spec.loader
+        lint_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lint_mod)
+
+        samples = [
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "ghp_" + "A" * 24,
+            "gho_" + "B" * 24,
+            "github_pat_" + "C" * 24,
+            "sk-ant-" + "D" * 24,
+            "sk-proj-" + "E" * 24,
+            "AKIA0123456789ABCDEF",
+        ]
+        for sample in samples:
+            diff = f"diff --git a/x.txt b/x.txt\n@@ -0,0 +1,1 @@\n+{sample}\n"
+            self.assertTrue(check_diff_secrets(diff), f"rails missed {sample}")
+            self.assertIsNotNone(lint_mod.SECRET.search(sample.encode("utf-8")), f"lint_vault missed {sample}")
+            self.assertTrue(check_pii({"text": sample}), f"kanban.pii missed {sample}")
 
     def test_command_secrets_and_override(self):
         self.assertTrue(check_command_secrets("cat .env"))

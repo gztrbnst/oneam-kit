@@ -558,6 +558,38 @@ class InstallerTests(IsolatedHome):
                     for name in ("hq-snapshot", "oneam-sync-labels"):
                         self.assertEqual((directory / name).is_symlink(), module in ("hq", "all"))
 
+    def test_install_no_symlinks_fallback(self):
+        self.env["ONEAM_INSTALL_NO_SYMLINKS"] = "1"
+        result = self.cli(
+            REPO / "install.sh",
+            "--all",
+            "--rails",
+            "--target",
+            "antigravity",
+        )
+        self.assertIn("симлинки недоступны, использовано копирование", result.stderr)
+        skill = self.home / ".gemini/config/plugins/oneam/skills/oneam-lint"
+        self.assertTrue((skill / "SKILL.md").is_file())
+        self.assertFalse(skill.is_symlink())
+        hook = self.home / ".gemini/config/plugins/oneam/hooks/session_handoff.py"
+        self.assertTrue(hook.is_file())
+        self.assertFalse(hook.is_symlink())
+        bin_oneam = self.home / ".local/bin/oneam"
+        self.assertTrue(bin_oneam.is_file())
+        self.assertFalse(bin_oneam.is_symlink())
+        git_hook = self.home / ".config/oneam/git-hooks/pre-commit"
+        self.assertTrue(git_hook.is_file())
+        self.assertFalse(git_hook.is_symlink())
+
+        codex_skill = self.write(self.home / ".codex/skills/oneam-handoff/SKILL.md", "Пользовательский")
+        self.cli(
+            REPO / "install.sh",
+            "--all",
+            "--target",
+            "codex",
+        )
+        self.assertEqual(codex_skill.read_text(), "Пользовательский")
+
 
 class OneamCliTests(IsolatedHome):
     def oneam(self, *args, **kwargs):

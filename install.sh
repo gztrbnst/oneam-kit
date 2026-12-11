@@ -14,6 +14,34 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 MODULES = ("memory", "kit", "hq")
+_SYMLINK_FALLBACK_WARNED = False
+
+
+def _warn_symlink_fallback():
+    global _SYMLINK_FALLBACK_WARNED
+    if not _SYMLINK_FALLBACK_WARNED:
+        print("OneAM: симлинки недоступны, использовано копирование", file=sys.stderr)
+        _SYMLINK_FALLBACK_WARNED = True
+
+
+def _force_no_symlinks():
+    return os.environ.get("ONEAM_INSTALL_NO_SYMLINKS", "").strip().lower() in {"1", "true", "yes"}
+
+
+def _copy_fallback(source, destination):
+    _warn_symlink_fallback()
+    if source.is_dir():
+        if destination.exists() or destination.is_symlink():
+            if destination.is_symlink() or destination.is_file():
+                destination.unlink()
+            else:
+                shutil.rmtree(destination)
+        shutil.copytree(source, destination)
+        return
+    with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
+        staged = Path(temp) / destination.name
+        shutil.copy2(source, staged)
+        os.replace(staged, destination)
 
 
 def copy_new_file(source, destination):
@@ -59,7 +87,16 @@ def install_link(source, destination):
         if destination.resolve(strict=False) == source.resolve():
             return
         destination.unlink()
-    destination.symlink_to(source, target_is_directory=source.is_dir())
+    if _force_no_symlinks():
+        _copy_fallback(source, destination)
+        return
+    try:
+        destination.symlink_to(source, target_is_directory=source.is_dir())
+    except OSError as error:
+        if os.name == "nt" or getattr(error, "winerror", None) == 1314 or isinstance(error, PermissionError):
+            _copy_fallback(source, destination)
+            return
+        raise
 
 
 def module_skills(repo, module):
@@ -112,7 +149,18 @@ def install_bins(repo, home, selected):
             copy_new_file(destination, backups / f"{source.name}.bak")
         with tempfile.TemporaryDirectory(dir=directory) as temp:
             link = Path(temp) / source.name
-            link.symlink_to(source)
+            if _force_no_symlinks():
+                _warn_symlink_fallback()
+                shutil.copy2(source, link)
+            else:
+                try:
+                    link.symlink_to(source)
+                except OSError as error:
+                    if os.name == "nt" or getattr(error, "winerror", None) == 1314 or isinstance(error, PermissionError):
+                        _warn_symlink_fallback()
+                        shutil.copy2(source, link)
+                    else:
+                        raise
             os.replace(link, destination)
 
 

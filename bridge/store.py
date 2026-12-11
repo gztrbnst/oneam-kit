@@ -35,58 +35,73 @@ _PRIORITY = {
     "status": -10,
 }
 
-_SCHEMA_SQL = """
-PRAGMA busy_timeout = 5000;
-PRAGMA secure_delete = ON;
-PRAGMA journal_mode = WAL;
-CREATE TABLE IF NOT EXISTS sessions (
-    session_id TEXT PRIMARY KEY,
-    harness TEXT NOT NULL,
-    role TEXT NOT NULL,
-    workspace TEXT NOT NULL,
-    pid INTEGER,
-    transcript TEXT,
-    metadata_json TEXT NOT NULL DEFAULT '{}',
-    first_seen INTEGER NOT NULL,
-    last_seen INTEGER NOT NULL,
-    ttl_sec INTEGER NOT NULL DEFAULT 3600
-);
-CREATE TABLE IF NOT EXISTS messages (
-    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-    id TEXT UNIQUE NOT NULL,
-    sender TEXT NOT NULL,
-    recipient TEXT NOT NULL,
-    topic TEXT,
-    revision INTEGER,
-    kind TEXT NOT NULL,
-    priority INTEGER NOT NULL,
-    created INTEGER NOT NULL,
-    expires INTEGER,
-    state TEXT NOT NULL,
-    body TEXT,
-    summary TEXT NOT NULL,
-    digest TEXT NOT NULL,
-    idem TEXT NOT NULL,
-    superseded_by TEXT,
-    offered INTEGER,
-    delivered INTEGER,
-    cancelled INTEGER,
-    active_stop INTEGER NOT NULL DEFAULT 0,
-    evidence TEXT,
-    UNIQUE(sender, idem)
-);
-CREATE TABLE IF NOT EXISTS wakes (
-    recipient TEXT PRIMARY KEY,
-    token TEXT NOT NULL,
-    state TEXT NOT NULL,
-    transport TEXT,
-    native_id TEXT,
-    updated INTEGER NOT NULL,
-    error TEXT
-);
-CREATE INDEX IF NOT EXISTS pending_recipient
-    ON messages(recipient, state, priority, seq);
-"""
+SCHEMA_VERSION = 1
+
+_PRAGMAS = (
+    "PRAGMA busy_timeout = 5000",
+    "PRAGMA secure_delete = ON",
+    "PRAGMA journal_mode = WAL",
+)
+
+_MIGRATIONS: dict[int, tuple[str, ...]] = {
+    1: (
+        """
+        CREATE TABLE IF NOT EXISTS sessions (
+            session_id TEXT PRIMARY KEY,
+            harness TEXT NOT NULL,
+            role TEXT NOT NULL,
+            workspace TEXT NOT NULL,
+            pid INTEGER,
+            transcript TEXT,
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            first_seen INTEGER NOT NULL,
+            last_seen INTEGER NOT NULL,
+            ttl_sec INTEGER NOT NULL DEFAULT 3600
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS messages (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            id TEXT UNIQUE NOT NULL,
+            sender TEXT NOT NULL,
+            recipient TEXT NOT NULL,
+            topic TEXT,
+            revision INTEGER,
+            kind TEXT NOT NULL,
+            priority INTEGER NOT NULL,
+            created INTEGER NOT NULL,
+            expires INTEGER,
+            state TEXT NOT NULL,
+            body TEXT,
+            summary TEXT NOT NULL,
+            digest TEXT NOT NULL,
+            idem TEXT NOT NULL,
+            superseded_by TEXT,
+            offered INTEGER,
+            delivered INTEGER,
+            cancelled INTEGER,
+            active_stop INTEGER NOT NULL DEFAULT 0,
+            evidence TEXT,
+            UNIQUE(sender, idem)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS wakes (
+            recipient TEXT PRIMARY KEY,
+            token TEXT NOT NULL,
+            state TEXT NOT NULL,
+            transport TEXT,
+            native_id TEXT,
+            updated INTEGER NOT NULL,
+            error TEXT
+        )
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS pending_recipient
+            ON messages(recipient, state, priority, seq)
+        """,
+    ),
+}
 
 
 class BridgeError(ValueError):
@@ -173,13 +188,40 @@ class SessionBridge:
     def __init__(self, db_path: Path | None = None) -> None:
         self.db_path = (db_path or default_db_path()).expanduser()
 
+    @staticmethod
+    def _ensure_schema(conn: sqlite3.Connection) -> None:
+        version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        if version == SCHEMA_VERSION:
+            return
+        if version > SCHEMA_VERSION:
+            raise BridgeError(
+                f"неподдерживаемая версия схемы БД: {version} (поддерживается <= {SCHEMA_VERSION})"
+            )
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            current = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if current > SCHEMA_VERSION:
+                raise BridgeError(
+                    f"неподдерживаемая версия схемы БД: {current} (поддерживается <= {SCHEMA_VERSION})"
+                )
+            for target in range(current + 1, SCHEMA_VERSION + 1):
+                for stmt in _MIGRATIONS[target]:
+                    conn.execute(stmt)
+                conn.execute(f"PRAGMA user_version = {target}")
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         try:
-            conn.executescript(_SCHEMA_SQL)
+            for pragma in _PRAGMAS:
+                conn.execute(pragma)
+            self._ensure_schema(conn)
             conn.execute("BEGIN IMMEDIATE")
             try:
                 yield conn

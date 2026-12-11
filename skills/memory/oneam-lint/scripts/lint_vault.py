@@ -18,7 +18,10 @@ SECONDS_PER_DAY = 86400
 REQUIRED_FIELDS = {"verified", "scope", "tags"}
 SECRET = re.compile(
     rb"-----BEGIN (?:[^-\r\n]+ )?PRIVATE KEY-----"
-    rb"|sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|Bearer [A-Za-z0-9._-]{20,}"
+    rb"|\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}\b"
+    rb"|\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"
+    rb"|\bAKIA[0-9A-Z]{16}\b"
+    rb"|Bearer [A-Za-z0-9._-]{20,}"
 )
 LINK = re.compile(
     r'(?<![!\\])\[(?:\\.|[^\]\\])*\]\(\s*'
