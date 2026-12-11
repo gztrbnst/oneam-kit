@@ -152,3 +152,13 @@ def truncate_utf8(text: str, max_bytes: int) -> str:
     if len(encoded) <= max_bytes:
         return text
     return encoded[:max_bytes].decode("utf-8", errors="ignore").rstrip()
+
+
+def strip_win_extended_prefix(raw_path: str) -> str:
+    """Strip Windows extended-length prefix (\\\\?\\ or \\\\?\\UNC\\) for path matching."""
+    if raw_path.startswith("\\\\?\\") or raw_path.startswith("//?/"):
+        rest = raw_path[4:]
+        if rest[:4].upper() in ("UNC\\", "UNC/"):
+            return ("\\\\" if raw_path.startswith("\\\\") else "//") + rest[4:]
+        return rest
+    return raw_path

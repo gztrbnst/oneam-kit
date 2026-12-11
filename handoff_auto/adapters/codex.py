@@ -17,6 +17,7 @@ from ..models import (
     IdleSession,
     SessionAdapter,
     build_bounded_digest,
+    strip_win_extended_prefix,
 )
 
 
@@ -122,7 +123,8 @@ class CodexAdapter(SessionAdapter):
                     continue
 
                 rollout_path = str(row["rollout_path"] or "").strip() or None
-                cwd = str(row["cwd"] or "").strip() or None
+                raw_cwd = str(row["cwd"] or "").strip()
+                cwd = strip_win_extended_prefix(raw_cwd) if raw_cwd else None
                 title = str(row["title"] or "").strip()
                 sessions.append(
                     IdleSession(

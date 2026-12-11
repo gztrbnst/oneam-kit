@@ -468,6 +468,28 @@ class HandoffAutoTests(unittest.TestCase):
         self.assertLessEqual(len(truncated.encode("utf-8")), 10)
         truncated.encode("utf-8").decode("utf-8")
 
+    def test_windows_extended_length_path_matching(self) -> None:
+        from handoff_auto.core import load_auto_config, resolve_session_slug
+        from handoff_auto.models import strip_win_extended_prefix
+
+        self.assertEqual(strip_win_extended_prefix(r"\\?\C:\Projects\demo"), r"C:\Projects\demo")
+        self.assertEqual(strip_win_extended_prefix(r"\\?\UNC\server\share\dir"), r"\\server\share\dir")
+        self.assertEqual(strip_win_extended_prefix("//?/C:/Projects/app"), "C:/Projects/app")
+        self.assertEqual(strip_win_extended_prefix("/home/user/projects/app"), "/home/user/projects/app")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            _, _, demo = _write_oneam_env(home)
+            cfg = load_auto_config(home=home)
+            ext_cwd = f"\\\\?\\{demo.resolve()}" if os.name == "nt" else f"//?/{demo.resolve()}"
+            sess = IdleSession(
+                adapter="codex",
+                session_id="cx-win-ext",
+                cwd=ext_cwd,
+                updated_at=1_700_000_000.0,
+            )
+            self.assertEqual(resolve_session_slug(sess, cfg), "demo")
+
     def test_cli_handoff_auto_and_adapters_isolated_home(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)

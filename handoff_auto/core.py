@@ -39,6 +39,7 @@ from .models import (
     IdleSession,
     SessionAdapter,
     redact_text,
+    strip_win_extended_prefix,
     truncate_utf8,
 )
 
@@ -264,9 +265,13 @@ def resolve_handoff_target(cfg: AutoHandoffConfig, slug: str) -> HandoffTarget:
     )
 
 
+_strip_win_extended_prefix = strip_win_extended_prefix
+
+
 def _safe_resolve(raw_path: str) -> Path | None:
+    cleaned = strip_win_extended_prefix(raw_path)
     try:
-        return Path(raw_path).expanduser().resolve()
+        return Path(cleaned).expanduser().resolve()
     except (OSError, ValueError, RuntimeError):
         return None
 
