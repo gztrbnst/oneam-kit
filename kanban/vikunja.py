@@ -297,25 +297,41 @@ class VikunjaProvider(KanbanProvider):
         search: str | None = None,
         limit: int = 50,
     ) -> list[KanbanTask]:
-        query: dict[str, Any] = {"per_page": max(1, min(int(limit), 200)), "page": 1}
-        if search:
-            query["s"] = search
-        if project_ref is not None:
+        target_limit = max(1, int(limit))
+        per_page = min(max(target_limit, 50), 200)
+        if isinstance(project_ref, int) and not isinstance(project_ref, bool):
+            path = f"/projects/{project_ref}/tasks"
+        elif project_ref is not None:
             project = self.resolve_project(project_ref)
             path = f"/projects/{project.id}/tasks"
         else:
             path = "/tasks/all"
-        _, data, _ = self._request("GET", path, query=query)
-        if not isinstance(data, list):
-            return []
 
-        tasks = [_parse_task(item) for item in data if isinstance(item, dict)]
-        if done is not None:
-            tasks = [t for t in tasks if t.done is done]
-        if label:
-            folded = label.strip().casefold()
-            tasks = [t for t in tasks if any(lbl.casefold() == folded for lbl in t.labels)]
-        return tasks[:limit]
+        folded = label.strip().casefold() if label else None
+        collected: list[KanbanTask] = []
+        max_pages = 20
+        for page in range(1, max_pages + 1):
+            query: dict[str, Any] = {"per_page": per_page, "page": page}
+            if search:
+                query["s"] = search
+            _, data, _ = self._request("GET", path, query=query)
+            if not isinstance(data, list) or not data:
+                break
+
+            page_tasks = [_parse_task(item) for item in data if isinstance(item, dict)]
+            for task in page_tasks:
+                if done is not None and task.done is not done:
+                    continue
+                if folded and not any(lbl.casefold() == folded for lbl in task.labels):
+                    continue
+                collected.append(task)
+                if len(collected) >= target_limit:
+                    return collected[:target_limit]
+
+            if len(data) < per_page:
+                break
+
+        return collected[:target_limit]
 
     def get_task(self, task_id: int) -> KanbanTask:
         _, data, _ = self._request("GET", f"/tasks/{int(task_id)}")

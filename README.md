@@ -73,11 +73,13 @@ oneam rails eol-fix script.sh tool.bat      # Безопасная нормал�
 oneam bridge register --session dev-1 --harness codex --role dev --workspace .
 oneam bridge list --json
 oneam bridge send --from coord-1 --to dev-1 --topic task-42 --revision 1 --message "Проверить сборку"
-oneam bridge poll --to dev-1 --claim --json
-oneam bridge ack <msg_id> --by dev-1
-oneam bridge stop --scope dev-1 --reason "Ждём уточнение требований"
-oneam bridge stops --json
+oneam bridge offer --to dev-1 --json
+oneam bridge ack --to dev-1 --id <msg_id>
+oneam bridge send --from coord-1 --to dev-1 --kind stop --message "Ждём уточнение требований"
+oneam bridge stops --to dev-1 --json
+oneam bridge cancel --actor coord-1 --id <stop_id> --reason "Уточнение получено"
 ```
+Для интеграции с опциональным внешним CLI-мостом `oneam-bridge` (если он установлен отдельно и доступен в `PATH` или через `ONEAM_BRIDGE_BIN`) предусмотрены подкоманды `oneam bridge ext-pull` и `oneam bridge ext-push`.
 
 ### Канбан и фильтр утечек (`oneam kanban`)
 Подробная настройка Vikunja, фильтра утечек и вебхуков — в [docs/kanban.md](docs/kanban.md).

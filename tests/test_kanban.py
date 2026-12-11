@@ -335,8 +335,9 @@ class TestKanbanConfigAndPii(unittest.TestCase):
         cases = [
             ("email", "Написать user@example.org по задаче"),
             ("phone", "Позвонить +1 (555) 123-45-67"),
-            ("bank-card", "Карта 4276 1234 5678 9012"),
+            ("bank-card", "Карта 4242 4242 4242 4242"),
             ("secret", "Токен tk_abcdefghijklmnopqrstuvwxyz1234"),
+            ("secret", "Заголовок Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"),
         ]
         for expected_rule, sample in cases:
             with self.subTest(rule=expected_rule):
@@ -345,6 +346,9 @@ class TestKanbanConfigAndPii(unittest.TestCase):
                 self.assertIn(expected_rule, rules)
                 for f in findings:
                     self.assertNotIn(sample, f.masked)
+
+        # Non-Luhn 16-digit grouped number must not trigger bank-card false positive
+        self.assertEqual(check_pii({"description": "ID 4276 1234 5678 9012"}), [])
 
 
 class TestVikunjaProviderAndCli(unittest.TestCase):
@@ -517,6 +521,20 @@ class TestKanbanWebhookToBridge(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
+
+    def test_webhook_rejects_non_loopback_without_secret_and_bad_task_id(self) -> None:
+        from kanban.config import KanbanError
+
+        with self.assertRaises(KanbanError):
+            serve_webhook(host="0.0.0.0", port=0, secret=None)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = SessionBridge(db_path=Path(tmp) / "bridge.db")
+            with self.assertRaises(KanbanError):
+                handle_webhook_event(
+                    {"event_name": "task.updated", "data": {"task": {"id": "not-a-number"}}},
+                    bridge,
+                )
 
 
 if __name__ == "__main__":

@@ -1,5 +1,7 @@
 """Pure stdlib checks for AI mentions, secret leaks, and EOL/BOM hygiene."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from fnmatch import fnmatch
 from pathlib import Path
@@ -23,9 +25,8 @@ AI_MENTION_PATTERNS = (
 
 BINARY_EXTENSIONS = (
     ".zip", ".7z", ".rar", ".gz", ".tgz",
-    ".cf", ".cfe", ".cfu", ".epf", ".erf", ".dt",
     ".png", ".jpg", ".jpeg", ".gif", ".pdf",
-    ".doc", ".docx", ".xls", ".xlsx", ".mxl",
+    ".doc", ".docx", ".xls", ".xlsx",
 )
 
 SECRET_EXAMPLE_SUFFIXES = (".example", ".sample", ".template", ".dist")
@@ -154,7 +155,7 @@ def check_diff_ai_mentions(
     current_file = ""
     in_hunk = False
 
-    for line in diff_text.splitlines():
+    for line in diff_text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
         if line.startswith("\x1d"):
             commit = line[1:].strip()
             in_hunk = False
@@ -217,7 +218,7 @@ def check_diff_secrets(diff_text: str) -> list[str]:
     current_file = ""
     in_hunk = False
 
-    for line in diff_text.splitlines():
+    for line in diff_text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
         if line.startswith("diff --git "):
             current_file = _parse_diff_file(line)
             in_hunk = False

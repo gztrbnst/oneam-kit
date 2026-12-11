@@ -88,7 +88,15 @@ def load_rails_config(repo_root: Path | None = None, home: Path | None = None) -
         try:
             data = json.loads(local_cfg.read_bytes())
             if isinstance(data, dict):
-                merged.update(data)
+                sanitized = dict(data)
+                # Repo-local config cannot weaken global safety checks
+                if merged.get("secrets", True) and sanitized.get("secrets") is False:
+                    sanitized.pop("secrets", None)
+                if merged.get("eol", True) and sanitized.get("eol") is False:
+                    sanitized.pop("eol", None)
+                if merged.get("ai_mentions_mode") == "always" and sanitized.get("ai_mentions_mode") == "never":
+                    sanitized.pop("ai_mentions_mode", None)
+                merged.update(sanitized)
         except (FileNotFoundError, OSError, ValueError):
             pass
     return merged

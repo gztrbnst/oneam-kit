@@ -211,7 +211,7 @@ def cmd_install(args: argparse.Namespace) -> int:
         print(f"OneAM rails: каталог не является Git-репозиторием ({repo_path})", file=sys.stderr)
         return 1
     git_dir_res = subprocess.run(
-        ["git", "rev-parse", "--git-dir"],
+        ["git", "rev-parse", "--git-common-dir"],
         cwd=root,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

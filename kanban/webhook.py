@@ -22,6 +22,18 @@ _HANDLED_EVENTS = {
 }
 
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _parse_int_id(value: Any, field: str) -> int:
+    if value is None or value == "":
+        return 0
+    try:
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        raise KanbanError("validation", f"некорректный числовой идентификатор в {field}") from exc
+
+
 def verify_signature(raw_body: bytes, signature: str | None, secret: str | None) -> bool:
     """Verify HMAC-SHA256 webhook signature (X-Vikunja-Signature / X-Signature-256)."""
     if not secret:
@@ -85,8 +97,8 @@ def handle_webhook_event(
             "reason": f"событие {event_name or 'unknown'} не требует пробуждения агента",
         }
 
-    task_id = int(task.get("id") or 0)
-    if not task_id:
+    task_id = _parse_int_id(task.get("id"), "data.task.id")
+    if task_id <= 0:
         raise KanbanError("validation", "в webhook payload отсутствует data.task.id")
 
     title = str(task.get("title") or f"Task #{task_id}").strip()
@@ -96,7 +108,7 @@ def handle_webhook_event(
     event_time = str(payload.get("time") or "").strip()
 
     if event_name == "task.comment.created":
-        comment_id = int((comment or {}).get("id") or 0)
+        comment_id = _parse_int_id((comment or {}).get("id"), "data.comment.id")
         comment_text = str((comment or {}).get("comment") or "").strip()
         summary = f"Vikunja #{task_id}: новый комментарий — {title}"[:180]
         lines = [f"[vikunja:{event_name}] #{task_id} {title}"]
@@ -159,6 +171,11 @@ def serve_webhook(
     needs_human_label: str = DEFAULT_NEEDS_HUMAN_LABEL,
 ) -> ThreadingHTTPServer:
     """Create a ThreadingHTTPServer that receives Vikunja webhooks and writes to SessionBridge."""
+    if host not in _LOOPBACK_HOSTS and not secret:
+        raise KanbanError(
+            "config-error",
+            "для прослушивания webhook вне loopback требуется ONEAM_KANBAN_WEBHOOK_SECRET",
+        )
     bridge = SessionBridge(db_path=db_path)
 
     class _Handler(BaseHTTPRequestHandler):

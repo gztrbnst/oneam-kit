@@ -72,6 +72,7 @@ _RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
             r"\bsk-[A-Za-z0-9_\-]{20,}\b|"
             r"\btk_[A-Za-z0-9_\-]{20,}\b|"
             r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b|"
+            r"(?i:\bBearer\s+[A-Za-z0-9._\-]{20,})\b|"
             r"(?i:\b(?:password|passwd|api[_-]?key|access[_-]?token|secret[_-]?key)\s*[:=]\s*['\"]?[^\s'\"]{8,})"
         ),
         "обнаружен секрет или токен",
@@ -79,8 +80,22 @@ _RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
 )
 
 
+def _luhn_valid(raw_number: str) -> bool:
+    digits = [int(ch) for ch in raw_number if ch.isdigit()]
+    if len(digits) != 16:
+        return False
+    total = 0
+    for idx, digit in enumerate(reversed(digits)):
+        if idx % 2 == 1:
+            doubled = digit * 2
+            total += doubled - 9 if doubled > 9 else doubled
+        else:
+            total += digit
+    return total % 10 == 0
+
+
 def check_pii(fields: Mapping[str, str | None]) -> list[PiiFinding]:
-    """Scan named text fields for PII or secrets. Returns list of findings."""
+    """Scan named text fields for sensitive data or secrets. Returns list of findings."""
     findings: list[PiiFinding] = []
     for field_name, raw_value in fields.items():
         if not raw_value:
@@ -88,6 +103,8 @@ def check_pii(fields: Mapping[str, str | None]) -> list[PiiFinding]:
         text = str(raw_value)
         for rule_name, pattern, reason in _RULES:
             for match in pattern.finditer(text):
+                if rule_name == "bank-card" and not _luhn_valid(match.group(0)):
+                    continue
                 findings.append(
                     PiiFinding(
                         rule=rule_name,
