@@ -279,7 +279,6 @@ class SessionHookTests(IsolatedHome):
         cyr_dir.mkdir(parents=True)
         self.assertEqual(handoff.workspace_slug(cyr_dir, self.root), "proekt")
 
-        # Oversized newer local handoff falls back to valid older vault handoff
         slug = handoff.workspace_slug(self.workspace, self.root)
         vault_h = self.write(self.root / f"personal/handoffs/{slug}.md", "Валидный handoff из vault")
         local_h = self.write(self.workspace / "handoff.md", "x" * 9000)
@@ -290,7 +289,6 @@ class SessionHookTests(IsolatedHome):
         self.assertIsNone(notice)
         self.assertIn("Валидный handoff из vault", fresh)
 
-        # When only a stale handoff exists, Codex and Claude Code hooks surface the warning
         vault_h.unlink()
         self.write(self.workspace / "handoff.md", "Старый handoff")
         old_ts = time.time() - 10 * 86400
@@ -367,7 +365,7 @@ class SessionBridgeAndKanbanInboxTests(IsolatedHome):
             {
                 "id": 12,
                 "project_id": 19,
-                "title": "Задача для агента [agent:dev]",
+                "title": "Задача для рига [agent:rig]",
                 "description": "",
                 "done": False,
                 "labels": [],
@@ -406,10 +404,10 @@ class SessionBridgeAndKanbanInboxTests(IsolatedHome):
                 self.home / ".config/oneam/kanban.env",
                 f"ONEAM_KANBAN_URL=http://127.0.0.1:{port}\nONEAM_KANBAN_TOKEN=test-token\n",
             )
-            self.config(agent_id="dev", session_kanban_limit=2)
+            self.config(agent_id="rig", session_kanban_limit=2)
             out = self.cli(sys.executable, REPO / "bin/oneam", "context", str(self.workspace)).stdout
             self.assertIn("OneAM Kanban (OneAM) · открыто 3 (показано 2):", out)
-            self.assertIn("#12 Задача для агента [agent:dev]", out)
+            self.assertIn("#12 Задача для рига [agent:rig]", out)
             self.assertIn("#11 [needs-human] Требует человека", out)
             self.assertNotIn("#10 Обычная задача", out)
             self.assertLess(out.index("#12"), out.index("#11"))
@@ -525,7 +523,7 @@ class InstallerTests(IsolatedHome):
         skills = self.home / ".hermes/profiles/fin/skills"
         result = self.cli(REPO / "install.sh", "--all", "--target", "hermes", "--hermes-profile", "fin")
         sources = sorted((REPO / "skills").glob("*/*/SKILL.md"))
-        self.assertEqual(len(sources), 7)
+        self.assertEqual(len(sources), 8)
         for source in sources:
             installed = skills / source.parent.name
             self.assertTrue(installed.is_symlink())
@@ -581,6 +579,7 @@ class InstallerTests(IsolatedHome):
         self.assertTrue(git_hook.is_file())
         self.assertFalse(git_hook.is_symlink())
 
+        # preserve_existing must still protect user skills under fallback mode
         codex_skill = self.write(self.home / ".codex/skills/oneam-handoff/SKILL.md", "Пользовательский")
         self.cli(
             REPO / "install.sh",
@@ -851,7 +850,7 @@ class SnapshotTests(IsolatedHome):
     def setUp(self):
         super().setUp()
         self.fake_git()
-        self.tool("oneam-bridge", 'print(\'{"items": []}\')')
+        self.tool("agy-bridge", 'print(\'{"items": []}\')')
         (self.workspace / ".git").mkdir()
 
     def snapshot(self, *args):

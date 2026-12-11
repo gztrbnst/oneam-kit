@@ -33,7 +33,7 @@ class PiiViolationError(KanbanError):
         rules = ", ".join(sorted({f.rule for f in findings}))
         super().__init__(
             "pii-blocked",
-            f"запись заблокирована фильтром утечек ({rules}): в Vikunja допускаются только короткие ссылки на задачи (jira, ticket, issue)",
+            f"запись заблокирована PII-гейтом ({rules}): в Vikunja допускаются только обезличенные ссылки (сд, jira, sppr)",
             findings=[f.to_dict() for f in findings],
         )
 
@@ -60,6 +60,21 @@ _RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
         "обнаружен номер телефона",
     ),
     (
+        "snils",
+        re.compile(r"(?<!\d)\d{3}-\d{3}-\d{3}\s\d{2}(?!\d)"),
+        "обнаружен СНИЛС",
+    ),
+    (
+        "inn",
+        re.compile(r"(?i)(?:инн|inn)\s*[:#№\-]?\s*\d{10}(?:\d{2})?\b"),
+        "обнаружен ИНН",
+    ),
+    (
+        "passport",
+        re.compile(r"(?i)(?:паспорт|passport)\s*[:#№\-]?\s*\d{2}\s?\d{2}\s*[№#]?\s*\d{6}\b"),
+        "обнаружены паспортные данные",
+    ),
+    (
         "bank-card",
         re.compile(r"(?<!\d)(?:\d{4}[\s\-]){3}\d{4}(?!\d)"),
         "обнаружен номер банковской карты",
@@ -77,6 +92,14 @@ _RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
             r"(?i:\b(?:password|passwd|api[_-]?key|access[_-]?token|secret[_-]?key)\s*[:=]\s*['\"]?[^\s'\"]{8,})"
         ),
         "обнаружен секрет или токен",
+    ),
+    (
+        "fio-marker",
+        re.compile(
+            r"(?i)\b(?:фио|заявитель|клиент|сотрудник|пользователь|контакт)\s*[:\-]\s*"
+            r"[А-ЯЁ][а-яё]{1,30}\s+[А-ЯЁ][а-яё]{1,30}(?:\s+[А-ЯЁ][а-яё]{1,30})?"
+        ),
+        "обнаружено ФИО/имя персоны после маркера",
     ),
 )
 
@@ -96,7 +119,7 @@ def _luhn_valid(raw_number: str) -> bool:
 
 
 def check_pii(fields: Mapping[str, str | None]) -> list[PiiFinding]:
-    """Scan named text fields for sensitive data or secrets. Returns list of findings."""
+    """Scan named text fields for PII or secrets. Returns list of findings."""
     findings: list[PiiFinding] = []
     for field_name, raw_value in fields.items():
         if not raw_value:
@@ -122,3 +145,25 @@ def assert_no_pii(fields: Mapping[str, str | None]) -> None:
     findings = check_pii(fields)
     if findings:
         raise PiiViolationError(findings)
+
+
+_PRIVATE_KEY_BLOCK_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+    re.DOTALL,
+)
+
+
+def redact_pii(text: str, *, placeholder: str = "[REDACTED]") -> str:
+    """Replace suspected PII and secrets in text using the canonical rules."""
+    if not text:
+        return text
+    result = _PRIVATE_KEY_BLOCK_RE.sub(placeholder, str(text))
+    for rule_name, pattern, _reason in _RULES:
+        if rule_name == "bank-card":
+            result = pattern.sub(
+                lambda m: placeholder if _luhn_valid(m.group(0)) else m.group(0),
+                result,
+            )
+        else:
+            result = pattern.sub(placeholder, result)
+    return result

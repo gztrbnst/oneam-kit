@@ -1,0 +1,506 @@
+"""Tests for cross-agent oneam handoff auto, adapters, PII redaction, and invariants."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+
+REPO = Path(__file__).resolve().parent.parent
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+from handoff_auto.adapters import AntigravityAdapter, CodexAdapter, register_adapter
+from handoff_auto.adapters.antigravity import parse_workspace_uris
+from handoff_auto.core import run_auto_handoff
+from handoff_auto.models import ArchiveResult, IdleSession, SessionAdapter, redact_text, truncate_utf8
+
+
+def _write_oneam_env(home: Path, *, max_bytes: int = 8000) -> tuple[Path, Path, Path]:
+    vault = home / "vault"
+    scope = vault / "personal"
+    (scope / "handoffs").mkdir(parents=True, exist_ok=True)
+    (scope / "archive/handoffs").mkdir(parents=True, exist_ok=True)
+    projects = home / "projects"
+    demo = projects / "demo"
+    (demo / "src").mkdir(parents=True, exist_ok=True)
+
+    cfg_dir = home / ".config/oneam"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "root": str(vault),
+                "default_scope": "personal",
+                "projects_dir": str(projects),
+                "handoff_max_bytes": max_bytes,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    return vault, scope, demo
+
+
+def _create_codex_db(
+    codex_dir: Path,
+    threads: list[tuple[str, str, str, int, int, str, int, str | None]],
+) -> Path:
+    codex_dir.mkdir(parents=True, exist_ok=True)
+    db_path = codex_dir / "state_5.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            """
+            CREATE TABLE threads (
+                id TEXT PRIMARY KEY,
+                rollout_path TEXT NOT NULL,
+                cwd TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                archived INTEGER NOT NULL DEFAULT 0,
+                archived_at INTEGER,
+                title TEXT NOT NULL DEFAULT '',
+                is_pinned INTEGER NOT NULL DEFAULT 0,
+                attached_thread_parent_id TEXT
+            )
+            """
+        )
+        for row in threads:
+            conn.execute(
+                """
+                INSERT INTO threads
+                (id, rollout_path, cwd, updated_at, archived, title, is_pinned, attached_thread_parent_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                row,
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    return db_path
+
+
+def _create_agy_summaries_db(
+    db_path: Path,
+    rows: list[tuple[str, str, str | None, int, int, str]],
+) -> Path:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            """
+            CREATE TABLE conversation_summaries (
+                conversation_id TEXT,
+                workspace_uris TEXT,
+                parent_conversation_id TEXT,
+                not_fully_idle INTEGER,
+                last_modified_time INTEGER,
+                title TEXT
+            )
+            """
+        )
+        conn.executemany(
+            "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return db_path
+
+
+class HandoffAutoTests(unittest.TestCase):
+    def test_merge_antigravity_and_codex_into_single_project_handoff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            _vault, scope, demo = _write_oneam_env(home)
+            now = 1_800_000_000.0
+            old_ts = int(now - 3600)
+
+            # Antigravity transcript (contains USER_INPUT, PLANNER_RESPONSE, and GENERIC tool output)
+            agy_conv_id = "agy-conv-001"
+            agy_brain = home / ".gemini/antigravity/brain"
+            agy_log = agy_brain / agy_conv_id / ".system_generated/logs/transcript.jsonl"
+            agy_log.parent.mkdir(parents=True, exist_ok=True)
+            agy_log.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "USER_INPUT", "content": "Сделали миграцию БД", "created_at": old_ts}),
+                        json.dumps({"type": "GENERIC", "content": "RAW_TOOL_DUMP_SHOULD_BE_STRIPPED", "created_at": old_ts + 1}),
+                        json.dumps({"type": "PLANNER_RESPONSE", "content": "Миграция v2 проверена", "created_at": old_ts + 2}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            agy_db = _create_agy_summaries_db(
+                home / ".gemini/antigravity/conversation_summaries.db",
+                [(agy_conv_id, json.dumps([demo.as_uri()]), None, 0, old_ts + 2, "AGY task")],
+            )
+
+            rpc_calls: list[tuple[str, dict]] = []
+
+            def fake_rpc(method: str, body: dict) -> dict:
+                rpc_calls.append((method, body))
+                if method == "ListConversations":
+                    return {
+                        "conversations": [
+                            {
+                                "id": agy_conv_id,
+                                "state": {"runState": "RUN_STATE_IDLE", "summary": "AGY task"},
+                                "annotations": {"archived": False, "pinned": False},
+                                "metadata": {},
+                            }
+                        ]
+                    }
+                if method == "UpdateConversation":
+                    return {"id": body["conversationId"], "annotations": body["annotations"]}
+                raise AssertionError(f"unexpected RPC {method}")
+
+            # Codex rollout in subdirectory demo/src
+            codex_id = "codex-thread-001"
+            rollout = home / ".codex/sessions/rollout-1.jsonl"
+            rollout.parent.mkdir(parents=True, exist_ok=True)
+            rollout.write_text(
+                "\n".join(
+                    [
+                        json.dumps({
+                            "type": "response_item",
+                            "payload": {
+                                "type": "message",
+                                "role": "developer",
+                                "content": [{"type": "input_text", "text": "DEV_PROMPT_STRIP"}],
+                            },
+                        }),
+                        json.dumps({
+                            "type": "response_item",
+                            "payload": {
+                                "type": "custom_tool_call_output",
+                                "output": "TOOL_OUTPUT_STRIP",
+                            },
+                        }),
+                        json.dumps({
+                            "type": "response_item",
+                            "payload": {
+                                "type": "message",
+                                "role": "user",
+                                "content": [{"type": "input_text", "text": "Добавь тесты API"}],
+                            },
+                        }),
+                        json.dumps({
+                            "type": "response_item",
+                            "payload": {
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [{"type": "output_text", "text": "Тесты API проходят 12/12"}],
+                            },
+                        }),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            codex_db = _create_codex_db(
+                home / ".codex",
+                [(codex_id, str(rollout), str(demo / "src"), old_ts + 100, 0, "Codex task", 0, None)],
+            )
+
+            seen_digests: list[str] = []
+
+            def fake_gen(slug: str, old: str | None, digest: str, max_bytes: int, latest: float | None) -> str:
+                seen_digests.append(digest)
+                return (
+                    f"# Handoff: {slug}\n\n"
+                    "## Дата/ветка\n- 2026-12-12, main\n\n"
+                    "## Состояние сейчас\n- Миграция v2 и тесты API 12/12\n\n"
+                    "## В работе\n- Готово\n\n"
+                    "## Ограничения/нельзя\n- Нет\n\n"
+                    "## Следующий шаг\n- Релиз\n"
+                )
+
+            agy_adapter = AntigravityAdapter(home=home, brain_dir=agy_brain, summaries_db=agy_db, rpc_caller=fake_rpc)
+            codex_adapter = CodexAdapter(home=home, db_path=codex_db)
+
+            report = run_auto_handoff(
+                idle_minutes=30,
+                apply=True,
+                adapters=[agy_adapter, codex_adapter],
+                generator=fake_gen,
+                home=home,
+                now=now,
+            )
+
+            self.assertEqual(report.errors, [])
+            self.assertEqual(report.handed_off, 1)
+            self.assertEqual(report.archived, 2)
+            self.assertEqual(len(seen_digests), 1)
+            digest = seen_digests[0]
+            self.assertIn("[antigravity]", digest)
+            self.assertIn("[codex]", digest)
+            self.assertIn("Миграция v2 проверена", digest)
+            self.assertIn("Тесты API проходят 12/12", digest)
+            self.assertNotIn("RAW_TOOL_DUMP_SHOULD_BE_STRIPPED", digest)
+            self.assertNotIn("DEV_PROMPT_STRIP", digest)
+            self.assertNotIn("TOOL_OUTPUT_STRIP", digest)
+
+            handoff_file = scope / "handoffs/demo.md"
+            self.assertTrue(handoff_file.is_file())
+            self.assertIn("Миграция v2 и тесты API 12/12", handoff_file.read_text(encoding="utf-8"))
+
+            # Antigravity RPC archive called
+            self.assertIn(
+                ("UpdateConversation", {"conversationId": agy_conv_id, "annotations": {"archived": True}}),
+                rpc_calls,
+            )
+            # Codex SQLite archived=1 and archived_at set
+            conn = sqlite3.connect(str(codex_db))
+            try:
+                archived, archived_at = conn.execute(
+                    "SELECT archived, archived_at FROM threads WHERE id = ?", (codex_id,)
+                ).fetchone()
+            finally:
+                conn.close()
+            self.assertEqual(archived, 1)
+            self.assertIsNotNone(archived_at)
+
+    def test_pii_and_secrets_redacted_before_llm_and_in_output(self) -> None:
+        fake_gh_token = "ghp_" + "1234567890abcdefghij123456"
+        raw = (
+            "Заявитель: Иванов Иван Иванович, email ivan@example.com, тел +7 (999) 123-45-67, "
+            f"СНИЛС 123-456-789 01, ИНН 7707083893, токен {fake_gh_token}, "
+            "Bearer abcdefghijklmnopqrstuvwxyz123456, --api-key supersecretvalue123"
+        )
+        redacted = redact_text(raw)
+        for leaked in (
+            "Иванов Иван",
+            "ivan@example.com",
+            "999",
+            "123-456-789 01",
+            "7707083893",
+            fake_gh_token,
+            "abcdefghijklmnopqrstuvwxyz",
+            "supersecretvalue123",
+        ):
+            self.assertNotIn(leaked, redacted)
+        self.assertIn("[REDACTED]", redacted)
+
+    def test_byte_limit_and_archive_appending(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            _vault, scope, demo = _write_oneam_env(home, max_bytes=300)
+            handoff_path = scope / "handoffs/demo.md"
+            handoff_path.write_text("# Handoff: demo\n\n## Дата/ветка\n- 2026-12-10\nСтарая версия 1\n", encoding="utf-8")
+
+            now = 1_800_000_000.0
+            rollout = home / ".codex/sessions/r.jsonl"
+            rollout.parent.mkdir(parents=True, exist_ok=True)
+            rollout.write_text(
+                json.dumps({
+                    "type": "response_item",
+                    "payload": {"type": "message", "role": "user", "content": "Проверка лимита"},
+                }) + "\n",
+                encoding="utf-8",
+            )
+            codex_db = _create_codex_db(
+                home / ".codex",
+                [("t1", str(rollout), str(demo), int(now - 4000), 0, "limit test", 0, None)],
+            )
+            adapter = CodexAdapter(home=home, db_path=codex_db)
+
+            oversized_gen = lambda *_: "# Handoff: demo\n\n" + ("Кириллица и детали проекта. " * 40)
+
+            rep1 = run_auto_handoff(
+                idle_minutes=30,
+                apply=True,
+                no_archive=True,
+                adapters=[adapter],
+                generator=oversized_gen,
+                home=home,
+                now=now,
+            )
+            self.assertEqual(rep1.errors, [])
+            self.assertEqual(rep1.handed_off, 1)
+            written = handoff_path.read_bytes()
+            self.assertLessEqual(len(written), 300)
+            written.decode("utf-8")  # valid UTF-8, no broken multibyte chars
+
+            archive_file = scope / "archive/handoffs/demo-2026-12-10.md"
+            self.assertTrue(archive_file.is_file())
+            self.assertIn("Старая версия 1", archive_file.read_text(encoding="utf-8"))
+
+            # Second update on the same dated handoff appends to archive rather than overwriting
+            handoff_path.write_text("# Handoff: demo\n\n## Дата/ветка\n- 2026-12-10\nСтарая версия 2\n", encoding="utf-8")
+            conn = sqlite3.connect(str(codex_db))
+            try:
+                conn.execute("UPDATE threads SET updated_at = ? WHERE id = 't1'", (int(now - 3000),))
+                conn.commit()
+            finally:
+                conn.close()
+
+            rep2 = run_auto_handoff(
+                idle_minutes=30,
+                apply=True,
+                no_archive=True,
+                adapters=[adapter],
+                generator=oversized_gen,
+                home=home,
+                now=now,
+            )
+            self.assertEqual(rep2.errors, [])
+            archived_text = archive_file.read_text(encoding="utf-8")
+            self.assertIn("Старая версия 1", archived_text)
+            self.assertIn("Старая версия 2", archived_text)
+            self.assertIn("---", archived_text)
+
+    def test_no_archive_when_handoff_generation_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            _vault, _scope, demo = _write_oneam_env(home)
+            now = 1_800_000_000.0
+            rollout = home / ".codex/sessions/r.jsonl"
+            rollout.parent.mkdir(parents=True, exist_ok=True)
+            rollout.write_text(
+                json.dumps({
+                    "type": "response_item",
+                    "payload": {"type": "message", "role": "user", "content": "Важная сессия"},
+                }) + "\n",
+                encoding="utf-8",
+            )
+            codex_db = _create_codex_db(
+                home / ".codex",
+                [("t-err", str(rollout), str(demo), int(now - 4000), 0, "err test", 0, None)],
+            )
+            adapter = CodexAdapter(home=home, db_path=codex_db)
+
+            def failing_gen(*_args):
+                raise RuntimeError("rig LLM unreachable")
+
+            report = run_auto_handoff(
+                idle_minutes=30,
+                apply=True,
+                adapters=[adapter],
+                generator=failing_gen,
+                home=home,
+                now=now,
+            )
+
+            self.assertEqual(report.handed_off, 0)
+            self.assertEqual(report.archived, 0)
+            self.assertEqual(len(report.errors), 1)
+            self.assertEqual(report.errors[0]["stage"], "handoff")
+
+            # Verify Codex thread is STILL unarchived
+            conn = sqlite3.connect(str(codex_db))
+            try:
+                (archived,) = conn.execute("SELECT archived FROM threads WHERE id = 't-err'").fetchone()
+            finally:
+                conn.close()
+            self.assertEqual(archived, 0)
+
+    def test_idempotency_dry_run_and_custom_adapter(self) -> None:
+        class DummyOpenCodeAdapter(SessionAdapter):
+            name = "opencode"
+
+            def __init__(self, cwd: str, ts: float) -> None:
+                self._cwd = cwd
+                self._ts = ts
+                self.archived_ids: list[str] = []
+
+            def is_available(self) -> bool:
+                return True
+
+            def list_idle_sessions(self, idle_minutes: int = 30, *, now: float | None = None) -> list[IdleSession]:
+                return [
+                    IdleSession(
+                        adapter=self.name,
+                        session_id="oc-1",
+                        cwd=self._cwd,
+                        updated_at=self._ts,
+                        title="OpenCode session",
+                    )
+                ]
+
+            def extract_digest(self, session: IdleSession, *, max_chars: int = 10000) -> str:
+                return "user: Сделали интеграцию OpenCode\nassistant: Проверено\n"
+
+            def archive_session(self, session: IdleSession) -> ArchiveResult:
+                self.archived_ids.append(session.session_id)
+                return ArchiveResult(archived=True)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            _vault, _scope, demo = _write_oneam_env(home)
+            now = 1_800_000_000.0
+            dummy = DummyOpenCodeAdapter(str(demo), now - 5000)
+
+            # Dry-run does not archive or write
+            dry = run_auto_handoff(idle_minutes=30, apply=False, adapters=[dummy], home=home, now=now)
+            self.assertEqual(dry.mode, "dry-run")
+            self.assertEqual(dry.handed_off, 0)
+            self.assertEqual(dummy.archived_ids, [])
+            self.assertEqual(len(dry.projects), 1)
+
+            # Apply writes handoff and archives
+            gen = lambda slug, *_: f"# Handoff: {slug}\n\n## Дата/ветка\n- 2026-12-12\n"
+            applied = run_auto_handoff(
+                idle_minutes=30, apply=True, adapters=[dummy], generator=gen, home=home, now=now
+            )
+            self.assertEqual(applied.handed_off, 1)
+            self.assertEqual(applied.archived, 1)
+            self.assertEqual(dummy.archived_ids, ["oc-1"])
+
+            # Second run with same timestamp is skipped as already_handed_off
+            again = run_auto_handoff(
+                idle_minutes=30, apply=True, adapters=[dummy], generator=gen, home=home, now=now
+            )
+            self.assertEqual(again.handed_off, 0)
+            self.assertEqual(again.skipped_counts.get("already_handed_off"), 1)
+
+    def test_windows_file_uri_and_truncate_utf8(self) -> None:
+        uris = parse_workspace_uris(json.dumps(["file:///C:/Users/dev/projects/1c-app"]))
+        self.assertEqual(uris, ["C:/Users/dev/projects/1c-app"])
+        truncated = truncate_utf8("Привет мир!", 10)
+        self.assertLessEqual(len(truncated.encode("utf-8")), 10)
+        truncated.encode("utf-8").decode("utf-8")
+
+    def test_cli_handoff_auto_and_adapters_isolated_home(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            _write_oneam_env(home)
+            env = {**os.environ, "HOME": str(home)}
+            env.pop("ANTIGRAVITY_LS_ADDRESS", None)
+            env.pop("ANTIGRAVITY_CSRF_TOKEN", None)
+
+            res_adapters = subprocess.run(
+                [sys.executable, str(REPO / "bin/oneam"), "handoff", "adapters", "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_adapters.returncode, 0, res_adapters.stderr)
+            data = json.loads(res_adapters.stdout)
+            names = [item["name"] for item in data["adapters"]]
+            self.assertIn("antigravity", names)
+            self.assertIn("codex", names)
+
+            res_auto = subprocess.run(
+                [sys.executable, str(REPO / "bin/oneam"), "handoff", "auto", "--dry-run", "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_auto.returncode, 0, res_auto.stderr)
+            auto_data = json.loads(res_auto.stdout)
+            self.assertTrue(auto_data["ok"])
+            self.assertEqual(auto_data["mode"], "dry-run")
+
+
+if __name__ == "__main__":
+    unittest.main()

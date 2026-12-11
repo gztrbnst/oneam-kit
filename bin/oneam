@@ -47,6 +47,10 @@ try:
     from kanban.cli import register_kanban_subparser
 except ModuleNotFoundError:
     register_kanban_subparser = None
+try:
+    from handoff_auto.cli import register_handoff_subparser
+except ModuleNotFoundError:
+    register_handoff_subparser = None
 
 
 def project_directories(config, home):
@@ -376,6 +380,8 @@ def main():
         register_adapter_subparser(commands)
     if register_kanban_subparser is not None:
         register_kanban_subparser(commands)
+    if register_handoff_subparser is not None:
+        register_handoff_subparser(commands)
 
     argv = sys.argv[1:]
     extra = []
