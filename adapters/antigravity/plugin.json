@@ -1,0 +1,6 @@
+{
+  "name": "oneam",
+  "displayName": "OneAM",
+  "description": "One Assistant Memory — персональная LLM-Wiki и автоподгрузка handoff.",
+  "version": "0.2.0"
+}

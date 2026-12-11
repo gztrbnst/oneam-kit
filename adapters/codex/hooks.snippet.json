@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$HOME/.codex/oneam/session_handoff.py\"",
+            "timeout": 8
+          }
+        ]
+      }
+    ]
+  }
+}

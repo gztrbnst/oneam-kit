@@ -1,0 +1,106 @@
+"""Strict PII & secret gate before writing anything to an external kanban board."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import re
+from typing import Any, Mapping
+
+from .config import KanbanError
+
+
+@dataclass(frozen=True)
+class PiiFinding:
+    rule: str
+    field: str
+    masked: str
+    reason: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "rule": self.rule,
+            "field": self.field,
+            "masked": self.masked,
+            "reason": self.reason,
+        }
+
+
+class PiiViolationError(KanbanError):
+    """Raised when outbound kanban text contains suspected PII or secrets."""
+
+    def __init__(self, findings: list[PiiFinding]) -> None:
+        self.pii_findings = list(findings)
+        rules = ", ".join(sorted({f.rule for f in findings}))
+        super().__init__(
+            "pii-blocked",
+            f"запись заблокирована фильтром утечек ({rules}): в Vikunja допускаются только короткие ссылки на задачи (jira, ticket, issue)",
+            findings=[f.to_dict() for f in findings],
+        )
+
+
+def _mask(value: str) -> str:
+    clean = re.sub(r"\s+", " ", value).strip()
+    if len(clean) <= 6:
+        return "***"
+    return f"{clean[:2]}***{clean[-2:]}"
+
+
+_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    (
+        "email",
+        re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
+        "обнаружен email-адрес",
+    ),
+    (
+        "phone",
+        re.compile(
+            r"(?<!\w)(?:\+7|8)[\s\-()]*9\d{2}[\s\-()]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}(?!\d)|"
+            r"(?<!\w)\+[1-9]\d{0,2}[\s\-()]*\d{2,4}[\s\-()]*\d{3,4}[\s\-]*\d{2,4}(?!\d)"
+        ),
+        "обнаружен номер телефона",
+    ),
+    (
+        "bank-card",
+        re.compile(r"(?<!\d)(?:\d{4}[\s\-]){3}\d{4}(?!\d)"),
+        "обнаружен номер банковской карты",
+    ),
+    (
+        "secret",
+        re.compile(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|"
+            r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|"
+            r"\bsk-[A-Za-z0-9_\-]{20,}\b|"
+            r"\btk_[A-Za-z0-9_\-]{20,}\b|"
+            r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b|"
+            r"(?i:\b(?:password|passwd|api[_-]?key|access[_-]?token|secret[_-]?key)\s*[:=]\s*['\"]?[^\s'\"]{8,})"
+        ),
+        "обнаружен секрет или токен",
+    ),
+)
+
+
+def check_pii(fields: Mapping[str, str | None]) -> list[PiiFinding]:
+    """Scan named text fields for PII or secrets. Returns list of findings."""
+    findings: list[PiiFinding] = []
+    for field_name, raw_value in fields.items():
+        if not raw_value:
+            continue
+        text = str(raw_value)
+        for rule_name, pattern, reason in _RULES:
+            for match in pattern.finditer(text):
+                findings.append(
+                    PiiFinding(
+                        rule=rule_name,
+                        field=field_name,
+                        masked=_mask(match.group(0)),
+                        reason=reason,
+                    )
+                )
+    return findings
+
+
+def assert_no_pii(fields: Mapping[str, str | None]) -> None:
+    """Raise PiiViolationError if any field contains suspected PII or secrets."""
+    findings = check_pii(fields)
+    if findings:
+        raise PiiViolationError(findings)

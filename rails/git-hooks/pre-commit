@@ -1,0 +1,34 @@
+#!/bin/sh
+set -eu
+[ "${ONEAM_RAILS_SKIP:-0}" = "1" ] && exit 0
+
+py_bin=""
+if [ -n "${ONEAM_PYTHON:-}" ] && "$ONEAM_PYTHON" -c "import sys" >/dev/null 2>&1; then
+    py_bin="$ONEAM_PYTHON"
+elif command -v python3 >/dev/null 2>&1 && python3 -c "import sys" >/dev/null 2>&1; then
+    py_bin="python3"
+elif command -v python >/dev/null 2>&1 && python -c "import sys" >/dev/null 2>&1; then
+    py_bin="python"
+fi
+
+if [ -n "$py_bin" ]; then
+    if [ -n "${ONEAM_BIN:-}" ] && [ -f "$ONEAM_BIN" ]; then
+        exec "$py_bin" "$ONEAM_BIN" rails hook pre-commit "$@"
+    fi
+
+    oneam_bin=$("$py_bin" -c 'import os, sys; print(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(sys.argv[1])))), "bin", "oneam"))' "$0")
+    if [ -f "$oneam_bin" ]; then
+        exec "$py_bin" "$oneam_bin" rails hook pre-commit "$@"
+    fi
+elif command -v py >/dev/null 2>&1 && py -3 -c "import sys" >/dev/null 2>&1; then
+    if [ -n "${ONEAM_BIN:-}" ] && [ -f "$ONEAM_BIN" ]; then
+        exec py -3 "$ONEAM_BIN" rails hook pre-commit "$@"
+    fi
+
+    oneam_bin=$(py -3 -c 'import os, sys; print(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(sys.argv[1])))), "bin", "oneam"))' "$0")
+    if [ -f "$oneam_bin" ]; then
+        exec py -3 "$oneam_bin" rails hook pre-commit "$@"
+    fi
+fi
+
+exec oneam rails hook pre-commit "$@"

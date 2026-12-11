@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""Print a bounded Markdown snapshot of the OneAM HQ."""
+
+import argparse
+from collections import deque
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "adapters"))
+from handoff import detect_github_repo, issue_labels, issue_order, load_config, workspace_slug
+
+DEFAULT_ROOT = Path.home() / "OneAM"
+DEFAULT_SCOPE = "personal"
+DEFAULT_PROJECTS = Path.home() / "projects"
+SECRET_LINE = re.compile(
+    r"\b(?:sk-|gh[pousr]_|github_pat_|Bearer\s+|PRIVATE KEY\b)"
+    r"|\b(?:password|passwd|secret|token|api[_-]?key)\s*[:=]",
+    re.IGNORECASE,
+)
+NEXT_STEP_HEADING = re.compile(r"^\s*##\s+Следующий шаг\s*#*\s*$")
+HEADING = re.compile(r"^\s*#{1,6}\s+")
+
+
+def nonnegative(value):
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("expected a nonnegative integer")
+    return number
+
+
+def configured_path(value, default=None):
+    if isinstance(value, str) and value and "\x00" not in value:
+        return Path(value).expanduser()
+    return default
+
+
+def valid_scope(scope):
+    return (
+        isinstance(scope, str)
+        and bool(scope)
+        and scope not in {".", ".."}
+        and "/" not in scope
+        and "\x00" not in scope
+    )
+
+
+def compact(value, limit=160):
+    line = " ".join(str(value if value is not None else "").split())
+    return line if len(line) <= limit else line[:limit - 1] + "…"
+
+
+def command(args, timeout, cwd=None):
+    try:
+        result = subprocess.run(
+            args, cwd=cwd, timeout=timeout, check=False,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, encoding="utf-8", errors="replace",
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GH_PROMPT_DISABLED": "1"},
+        )
+    except subprocess.TimeoutExpired:
+        return None, f"timeout ({timeout}s)"
+    except OSError:
+        return None, f"could not run {args[0]}"
+    if result.returncode:
+        return None, f"exit {result.returncode}"
+    return result.stdout, None
+
+
+def json_command(args, timeout, cwd=None, field=None):
+    output, error = command(args, timeout, cwd)
+    if error:
+        return [], error
+    try:
+        data = json.loads(output)
+        if field is not None:
+            data = data[field]
+        if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        return [], "unexpected JSON"
+    return data, None
+
+
+def pending_lines():
+    items, error = json_command(["oneam-bridge", "list", "--status", "pending"], 8,
+                                field="items")
+    if error:
+        yield f"- oneam-bridge: {error}"
+        return
+    yield f"- Pending: {len(items)}"
+    for item in items:
+        ident = compact(item.get("id"))[:8]
+        date = compact(item.get("created_at"))[:10]
+        direction = compact(item.get("direction"), 30)
+        domain = compact(item.get("domain"), 40)
+        yield f"- `{ident}` {direction} · {domain} · {date} — {compact(item.get('title'), 100)}"
+        summary = compact(item.get("summary"), 140)
+        if summary:
+            yield f"  {summary}"
+
+
+def git_status(path):
+    output, error = command(["git", "-C", str(path), "status", "-sb"], 6)
+    if error:
+        return f"git status: {error}"
+    lines = output.splitlines()
+    branch = lines[0].removeprefix("## ") if lines else "branch unavailable"
+    changes = lines[1:]
+    status = f"{compact(branch, 100)} · {len(changes)} changed"
+    if changes:
+        status += " · " + ", ".join(compact(line, 72) for line in changes[:5])
+        if len(changes) > 5:
+            status += " …"
+    return status
+
+
+def project_lines(projects_dir, no_gh, root):
+    projects = sorted(path for path in projects_dir.iterdir()
+                      if path.is_dir() and (path / ".git").exists()) if projects_dir.is_dir() else []
+    if not projects:
+        yield "- No Git projects found."
+    for path in projects:
+        yield f"- **{compact(path.name)}** · {git_status(path)}"
+        if no_gh or path.resolve() == root.resolve():
+            continue
+        repo = detect_github_repo(path)
+        if repo is None:
+            continue
+        issues, error = json_command(
+            ["gh", "issue", "list", "--repo", repo, "--state", "open", "--limit", "10",
+             "--json", "number,title,labels"], 6, cwd=path,
+        )
+        if error:
+            yield f"  - Open issues: {error}"
+        elif not issues:
+            yield "  - No open issues."
+        for issue in sorted((item for item in issues if type(item.get("number")) is int), key=issue_order):
+            labels = issue_labels(issue)
+            prefix = "[HQ] " if "from-hq" in labels else ""
+            suffix = f" [{', '.join(compact(label, 36) for label in labels)}]" if labels else ""
+            yield f"  - {prefix}#{issue['number']} {compact(issue.get('title'), 100)}{suffix}"
+
+
+def next_step(path):
+    try:
+        with path.open(encoding="utf-8", errors="replace") as stream:
+            found = False
+            in_comment = False
+            for line in stream:
+                if not found:
+                    found = bool(NEXT_STEP_HEADING.fullmatch(line))
+                    continue
+                content = line.strip()
+                if in_comment or content.startswith("<!--"):
+                    in_comment = "-->" not in content
+                    continue
+                if HEADING.match(line):
+                    break
+                if content and not content.startswith(("```", "~~~")) and not SECRET_LINE.search(content):
+                    return compact(content, 140)
+    except OSError:
+        pass
+    return None
+
+
+def contour_lines(contours, root, scope, now):
+    for contour in contours:
+        value = contour.get("path") if isinstance(contour, dict) else contour
+        path = configured_path(value)
+        if path is None:
+            continue
+        name = (contour.get("name") if isinstance(contour, dict) else None) or path.name or str(path)
+        prefix = f"- **{compact(name)}**"
+        candidates = [path / "handoff.md", path / "HANDOFF.md"]
+        slug = workspace_slug(path, root)
+        if slug:
+            candidates.append(root / scope / "handoffs" / f"{slug}.md")
+        for candidate in candidates:
+            if not candidate.is_file():
+                continue
+            try:
+                info = candidate.stat()
+            except OSError:
+                continue
+            hours = max(0, now.timestamp() - info.st_mtime) / 3600
+            age = f"{hours / 24:.1f}d" if hours >= 24 else f"{hours:.1f}h"
+            yield f"{prefix} · handoff {age} · {info.st_size}B"
+            first = next_step(candidate)
+            if first:
+                yield f"  {first}"
+            break
+        else:
+            yield f"{prefix} · no handoff.md"
+
+
+def wiki_lines(wiki):
+    if wiki.is_dir():
+        for path in sorted(wiki.iterdir()):
+            if path.is_dir():
+                count = sum(page.is_file() for page in path.rglob("*.md"))
+                yield f"- {compact(path.name)} · {count} .md"
+
+
+def log_lines(log, now, limit):
+    if not limit:
+        return
+    path = log / f"{now:%Y-%m}.md"
+    if not path.is_file():
+        path = max((page for page in log.glob("*.md") if page.is_file()), default=None)
+    if path is None:
+        yield "- No log found."
+        return
+    try:
+        with path.open(encoding="utf-8", errors="replace") as stream:
+            tail = deque((compact(line) for line in stream if line.strip()), maxlen=limit)
+    except OSError:
+        yield "- Could not read log."
+        return
+    yield f"- {compact(path.name)}"
+    yield from tail
+
+
+def bounded_output(lines, budget):
+    marker = f"... [truncated to {budget} bytes]".encode()
+    chunks = []
+    size = 0
+    for line in lines:
+        chunk = line.encode("utf-8", errors="replace") + b"\n"
+        if size + len(chunk) > budget:
+            while chunks and size + len(marker) > budget:
+                size -= len(chunks.pop())
+            return b"".join(chunks) + (marker if len(marker) <= budget else b"")
+        chunks.append(chunk)
+        size += len(chunk)
+    return b"".join(chunks)
+
+
+def snapshot(root, scope, projects, contours, limit, no_gh):
+    utc = datetime.now(timezone.utc)
+    local = utc.astimezone()
+    yield "# OneAM HQ snapshot"
+    yield f"- UTC {utc.isoformat(timespec='seconds')} · local {local.isoformat(timespec='seconds')}"
+    yield f"- Root: {compact(root, 240)} · scope: {compact(scope)}"
+    yield ""
+    yield "## OneAM-Bridge pending"
+    yield from pending_lines()
+    yield ""
+    yield "## Projects"
+    yield from project_lines(projects, no_gh, root)
+    if contours:
+        yield ""
+        yield "## Non-Git contours"
+        yield from contour_lines(contours, root, scope, utc)
+    yield ""
+    yield "## OneAM vault"
+    yield f"- {git_status(root)}"
+    yield from wiki_lines(root / scope / "wiki")
+    yield ""
+    yield "## Log tail"
+    yield from log_lines(root / scope / "log", local, limit)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--scope")
+    parser.add_argument("--log-lines", type=nonnegative, default=20)
+    parser.add_argument("--max-bytes", type=nonnegative, default=4096)
+    parser.add_argument("--no-gh", action="store_true")
+    args = parser.parse_args()
+    if args.scope is not None and not valid_scope(args.scope):
+        parser.error("--scope must be a single directory name")
+    config = load_config(Path.home())
+    root = configured_path(config.get("root"), DEFAULT_ROOT)
+    projects = configured_path(config.get("projects_dir"), DEFAULT_PROJECTS)
+    contours = config.get("handoff_contours")
+    if not isinstance(contours, list):
+        contours = []
+    scope = config.get("default_scope")
+    scope = args.scope or (scope if valid_scope(scope) else DEFAULT_SCOPE)
+    lines = snapshot(root, scope, projects, contours, args.log_lines, args.no_gh)
+    sys.stdout.buffer.write(bounded_output(lines, args.max_bytes))
+
+
+if __name__ == "__main__":
+    main()

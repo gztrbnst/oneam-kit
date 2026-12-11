@@ -1,0 +1,11 @@
+{
+  "oneam-session-handoff": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 ./hooks/session_handoff.py",
+        "timeout": 8
+      }
+    ]
+  }
+}

@@ -1,0 +1,386 @@
+#!/usr/bin/env python3
+"""Inspect OneAM context and start an agent in a project."""
+
+import argparse
+from collections import Counter
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import sys
+import time
+
+sys.dont_write_bytecode = True
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / "adapters"))
+from handoff import (
+    DEFAULT_MAX_AGE_DAYS, DEFAULT_MAX_BYTES, SECONDS_PER_DAY, config_root,
+    handoff_candidates, handoff_drift, load_config, positive_int, read_config,
+    resolve_session_context, scope_directory, workspace_slug,
+)
+try:
+    from rails.cli import register_rails_subparser
+except ModuleNotFoundError:
+    register_rails_subparser = None
+try:
+    from rig_client.cli import register_rig_subparser
+except ModuleNotFoundError:
+    register_rig_subparser = None
+try:
+    from bridge.cli import register_bridge_subparser
+except ModuleNotFoundError:
+    register_bridge_subparser = None
+try:
+    from contract import register_adapter_subparser
+except ModuleNotFoundError:
+    register_adapter_subparser = None
+try:
+    from kanban.cli import register_kanban_subparser
+except ModuleNotFoundError:
+    register_kanban_subparser = None
+
+
+def project_directories(config, home):
+    directory = Path(config.get("projects_dir") or home / "projects").expanduser()
+    return sorted(path for path in directory.iterdir() if path.is_dir()) if directory.is_dir() else []
+
+
+def configured_contours(config):
+    contours = config.get("handoff_contours", [])
+    for contour in contours if isinstance(contours, list) else []:
+        value = contour.get("path") if isinstance(contour, dict) else contour
+        if not isinstance(value, str) or not value or "\x00" in value:
+            continue
+        path = Path(value).expanduser()
+        name = contour.get("name") if isinstance(contour, dict) else None
+        yield name if isinstance(name, str) and name else path.name, path
+
+
+def handoff_status(workspace, config, root):
+    candidates, vault_path = handoff_candidates(workspace, config, root)
+    if not candidates:
+        return "WARN", "handoff отсутствует"
+
+    path, info = candidates[0]
+    age = max(0, time.time() - info.st_mtime)
+    max_age = positive_int(config, "handoff_max_age_days", DEFAULT_MAX_AGE_DAYS)
+    max_bytes = positive_int(config, "handoff_max_bytes", DEFAULT_MAX_BYTES)
+    stale = age > max_age * SECONDS_PER_DAY
+    details = ["handoff устарел" if stale else "handoff свежий"]
+    level = "WARN" if stale else "OK"
+    if info.st_size > max_bytes:
+        level = "FAIL"
+        details.append(f"размер {info.st_size} > {max_bytes} байт")
+    elif info.st_size * 100 >= max_bytes * 95:
+        level = "WARN"
+        details.append(f"близко к лимиту ({info.st_size}/{max_bytes} байт)")
+    other = handoff_drift(candidates, vault_path, path)
+    if other is not None:
+        if level == "OK":
+            level = "WARN"
+        details.append(f"дрифт с {other}")
+    return level, f"{', '.join(details)} ({path})"
+
+
+def context(args):
+    workspace = args.path.expanduser().resolve()
+    fresh, notice, issues = resolve_session_context(workspace)
+    if args.json:
+        home = Path.home()
+        root = config_root(load_config(home), home)
+        print(json.dumps({
+            "workspace": str(workspace), "slug": workspace_slug(workspace, root),
+            "handoff": fresh, "notice": notice, "issues": issues,
+        }, ensure_ascii=False))
+    else:
+        output = "\n\n".join(part for part in (fresh, notice, issues) if part)
+        if output:
+            print(output)
+    return 0
+
+
+def configured_hermes_profile(config):
+    profile = config.get("hermes_profile")
+    if isinstance(profile, str) and profile != "default" and re.fullmatch(r"[a-zA-Z0-9_-]+", profile):
+        return profile
+    return None
+
+
+def harness_checks(home, hermes_profile=None):
+    skills = sorted(path.parent.name for path in (REPO / "skills").glob("*/*/SKILL.md"))
+    for base, relative in (
+        (".gemini", "config/plugins/oneam/skills"), (".codex", "skills"),
+        (".hermes", "skills"), (".claude", "skills"),
+        (".config/opencode", "skills"),
+    ):
+        harness = home / base
+        if not harness.is_dir():
+            continue
+        directory = harness / relative
+        installed = [name for name in skills if (directory / name / "SKILL.md").is_file()]
+        if installed:
+            yield "OK", f"{directory} — {', '.join(installed)}"
+        else:
+            yield "WARN", f"{directory} — навыки OneAM отсутствуют"
+        for name in skills:
+            skill = directory / name
+            if (skill.exists() or skill.is_symlink()) and name not in installed:
+                yield "WARN", f"{skill} — отсутствует SKILL.md"
+        if base == ".codex":
+            for name in ("AGENTS.md", "hooks.json"):
+                path = harness / name
+                yield ("OK", str(path)) if path.is_file() else ("WARN", f"{path} отсутствует")
+
+    if hermes_profile:
+        profile = home / ".hermes/profiles" / hermes_profile
+        directory = profile / "skills"
+        missing = [name for name in skills if not (directory / name / "SKILL.md").is_file()]
+        if missing:
+            yield "WARN", f"{directory} — отсутствуют навыки OneAM: {', '.join(missing)}"
+        else:
+            yield "OK", f"{directory} — {', '.join(skills)}"
+        soul = profile / "SOUL.md"
+        yield ("OK", str(soul)) if soul.is_file() else ("WARN", f"{soul} отсутствует")
+
+
+def doctor_checks(home):
+    config_path = home / ".config/oneam/config.json"
+    try:
+        config = read_config(home)
+    except FileNotFoundError:
+        yield "WARN", f"{config_path} отсутствует, используются настройки по умолчанию"
+        config = {}
+    except (OSError, ValueError):
+        yield "FAIL", f"{config_path} — не удалось прочитать JSON-конфигурацию"
+        yield from harness_checks(home)
+        return
+    else:
+        for key in ("root", "projects_dir"):
+            if key in config and (not isinstance(config[key], str) or not config[key] or "\x00" in config[key]):
+                yield "FAIL", f"{config_path} — неверный путь в поле {key}"
+                yield from harness_checks(home)
+                return
+        yield "OK", str(config_path)
+
+    yield from harness_checks(home, configured_hermes_profile(config))
+    try:
+        root = config_root(config, home).resolve()
+        projects = project_directories(config, home)
+        contours = list(configured_contours(config))
+    except (OSError, ValueError, RuntimeError):
+        yield "FAIL", "не удалось открыть настроенные пути OneAM"
+        return
+    if root.is_dir():
+        yield "OK", f"vault {root}"
+        index = scope_directory(config, root) / "index.md"
+        yield ("OK", str(index)) if index.is_file() else ("FAIL", f"{index} отсутствует")
+    else:
+        yield "FAIL", f"vault {root} отсутствует"
+    workspaces = [("hq", root)] + [(path.name, path) for path in projects] + contours
+    for name, path in workspaces:
+        try:
+            level, status = handoff_status(path.resolve(), config, root)
+        except (OSError, ValueError, RuntimeError):
+            level, status = "WARN", f"не удалось проверить handoff ({path})"
+        yield level, f"{name} — {status}"
+
+
+def doctor(args):
+    counts = Counter()
+    for level, detail in doctor_checks(Path.home()):
+        counts[level] += 1
+        print(f"{level} {detail}")
+    print("Итого " + " / ".join(f"{level} {counts[level]}" for level in ("OK", "WARN", "FAIL")))
+    return int(bool(counts["FAIL"] or (args.strict and counts["WARN"])))
+
+
+def resolve_project(project, config, root, home):
+    if project is None:
+        return Path.cwd()
+    if project == "hq":
+        target = root
+    else:
+        target = Path(project).expanduser()
+        if not target.exists():
+            matches = set()
+            projects = ((path.name, path) for path in project_directories(config, home))
+            for name, path in (*projects, *configured_contours(config)):
+                aliases = (name.casefold(), path.name.casefold(), workspace_slug(path, root))
+                if project.casefold() in aliases:
+                    matches.add(path.resolve())
+            if len(matches) > 1:
+                raise ValueError(f"найдено несколько проектов «{project}», укажите путь")
+            if matches:
+                target = matches.pop()
+    if not target.is_dir():
+        raise ValueError(f"каталог проекта не найден ({target})")
+    return target.resolve()
+
+
+def codex_handoff_args(config, root, target, dry_run):
+    root = root.resolve()
+    scope = scope_directory(config, root)
+    if target == root or not scope.is_dir() or scope.is_symlink():
+        return []
+
+    flags = []
+    for directory in (scope / "handoffs", scope / "archive/handoffs"):
+        try:
+            if directory.resolve() != directory:
+                raise ValueError("путь проходит через симлинк")
+            if not dry_run:
+                directory.mkdir(parents=True, exist_ok=True)
+            elif directory.exists() and not directory.is_dir():
+                raise ValueError("ожидался каталог")
+        except (OSError, ValueError, RuntimeError) as error:
+            print(f"OneAM: каталог handoff недоступен ({directory}): {error}", file=sys.stderr)
+            continue
+        flags.extend(("--add-dir", str(directory)))
+    return flags
+
+
+def codex_project_args(config, target):
+    paths_by_project = config.get("codex_write_dirs", {})
+    if not isinstance(paths_by_project, dict) or str(target) not in paths_by_project:
+        try:
+            local = json.loads((REPO / "config.local.json").read_bytes())
+        except FileNotFoundError:
+            return []
+        except (OSError, ValueError) as error:
+            print(f"OneAM: не удалось прочитать config.local.json ({error})", file=sys.stderr)
+            return []
+        paths_by_project = local.get("codex_write_dirs", {}) if isinstance(local, dict) else {}
+
+    paths = paths_by_project.get(str(target), []) if isinstance(paths_by_project, dict) else []
+    if not isinstance(paths, list):
+        return []
+    flags = []
+    seen = {target}
+    for path in paths:
+        if not isinstance(path, str) or not path or "\x00" in path:
+            continue
+        try:
+            directory = Path(path).expanduser()
+            if not directory.is_absolute():
+                raise ValueError("ожидался абсолютный путь")
+            directory = directory.resolve(strict=True)
+            if not directory.is_dir():
+                raise ValueError("ожидался каталог")
+        except (OSError, ValueError, RuntimeError) as error:
+            print(f"OneAM: дополнительный каталог Codex недоступен ({path}): {error}", file=sys.stderr)
+            continue
+        if directory not in seen:
+            flags.extend(("--add-dir", str(directory)))
+            seen.add(directory)
+    return flags
+
+
+def go(args):
+    home = Path.home()
+    config = load_config(home)
+    try:
+        root = config_root(config, home)
+        target = resolve_project(args.project, config, root, home)
+    except (OSError, ValueError, TypeError, RuntimeError) as error:
+        print(f"OneAM: {error}", file=sys.stderr)
+        return 1
+    try:
+        _, status = handoff_status(target, config, root)
+    except (OSError, ValueError, RuntimeError):
+        status = "не удалось проверить handoff"
+    print(f"OneAM: {status}", file=sys.stderr)
+
+    cmd = [args.harness]
+    if args.harness == "codex":
+        git_dir = target / ".git"
+        local_git_dir = not git_dir.is_symlink() and git_dir.is_dir()
+        if args.git_write is True and not local_git_dir:
+            print("OneAM: --git-write требует обычный репозиторий с каталогом .git", file=sys.stderr)
+            return 1
+        if local_git_dir and args.git_write is not False:
+            path = json.dumps(str(git_dir), ensure_ascii=False)
+            cmd += ["-c", 'default_permissions="oneam-git"',
+                    "-c", 'permissions.oneam-git.extends=":workspace"',
+                    "-c", f'permissions.oneam-git.filesystem={{{path}="write"}}',
+                    "-c", "permissions.oneam-git.network.enabled=true"]
+        else:
+            cmd += ["-c", 'sandbox_mode="workspace-write"',
+                    "-c", "sandbox_workspace_write.network_access=true"]
+        cmd += codex_handoff_args(config, root, target, args.dry_run)
+        cmd += codex_project_args(config, target)
+    elif args.harness == "hermes":
+        profile = args.profile if args.profile is not None else configured_hermes_profile(config)
+        if profile and profile != "default":
+            cmd += ["--profile", profile]
+    if args.model and args.harness != "agy":
+        cmd += ["--model" if args.harness == "claude" else "-m", args.model]
+    if args.harness == "hermes":
+        cmd += ["--in", str(target)]
+    elif args.harness == "agy":
+        cmd.append(str(target))
+    cmd += args.extra
+    if args.dry_run:
+        print(f"cwd={shlex.quote(str(target))}")
+        print(shlex.join(cmd))
+        return 0
+    try:
+        os.chdir(target)
+    except OSError as error:
+        print(f"OneAM: не удалось открыть {target} ({error.strerror})", file=sys.stderr)
+        return 1
+    try:
+        os.execvp(cmd[0], cmd)
+    except FileNotFoundError:
+        print(f"OneAM: команда {cmd[0]} не найдена в PATH", file=sys.stderr)
+        return 127
+    except OSError as error:
+        print(f"OneAM: не удалось запустить {cmd[0]} ({error.strerror})", file=sys.stderr)
+        return 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    context_parser = commands.add_parser("context", help="показать handoff и открытые Issues")
+    context_parser.add_argument("path", nargs="?", type=Path, default=Path.cwd())
+    context_parser.add_argument("--json", action="store_true")
+    context_parser.set_defaults(run=context)
+    doctor_parser = commands.add_parser("doctor", help="проверить конфигурацию, навыки и handoff")
+    doctor_parser.add_argument("--strict", action="store_true", help="возвращать код 1 и при WARN")
+    doctor_parser.set_defaults(run=doctor)
+    go_parser = commands.add_parser("go", help="запустить агента в каталоге проекта")
+    go_parser.add_argument("harness", choices=("codex", "hermes", "agy", "claude", "opencode"))
+    go_parser.add_argument("project", nargs="?")
+    go_parser.add_argument("--model")
+    go_parser.add_argument("--profile", help="профиль Hermes")
+    go_parser.add_argument("--git-write", action=argparse.BooleanOptionalAction,
+                           help="запись Codex в .git проекта (по умолчанию для обычного репозитория)")
+    go_parser.add_argument("--dry-run", action="store_true")
+    go_parser.set_defaults(run=go)
+    if register_rails_subparser is not None:
+        register_rails_subparser(commands)
+    if register_rig_subparser is not None:
+        register_rig_subparser(commands)
+    if register_bridge_subparser is not None:
+        register_bridge_subparser(commands)
+    if register_adapter_subparser is not None:
+        register_adapter_subparser(commands)
+    if register_kanban_subparser is not None:
+        register_kanban_subparser(commands)
+
+    argv = sys.argv[1:]
+    extra = []
+    if argv[:1] == ["go"] and "--" in argv:
+        separator = argv.index("--")
+        argv, extra = argv[:separator], argv[separator + 1:]
+    args = parser.parse_args(argv)
+    if args.command == "go" and args.git_write is not None and args.harness != "codex":
+        go_parser.error("--git-write и --no-git-write доступны только для Codex")
+    args.extra = extra
+    return args.run(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

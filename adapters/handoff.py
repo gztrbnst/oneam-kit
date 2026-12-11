@@ -1,0 +1,480 @@
+"""Shared handoff resolution for the session hooks."""
+
+import json
+import os
+import re
+import sqlite3
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SECONDS_PER_DAY = 86400
+DEFAULT_MAX_AGE_DAYS = 7
+DEFAULT_MAX_BYTES = 8000
+ISSUES_MAX_BYTES = 1500
+BRIDGE_MAX_BYTES = 1200
+KANBAN_MAX_BYTES = 1500
+AGENT_TAG_RE = re.compile(r"\[agent:([a-zA-Z0-9._\-]{1,64})\]")
+GITHUB_REMOTE = re.compile(
+    r"^(?:(?:https?|ssh|git)://)?(?:[^/@:\s]+@)?github\.com[:/]([^/\s]+/[^/\s.]+?)(?:\.git)?/?$"
+)
+
+
+def read_config(home):
+    config = json.loads((home / ".config/oneam/config.json").read_bytes())
+    if not isinstance(config, dict):
+        raise ValueError("config must be a JSON object")
+    return config
+
+
+def load_config(home):
+    try:
+        return read_config(home)
+    except (OSError, ValueError):
+        return {}
+
+
+def positive_int(config, key, default):
+    value = config.get(key)
+    return value if type(value) is int and value > 0 else default
+
+
+def has_index_entries(index):
+    try:
+        contents = re.sub(r"<!--.*?(?:-->|\Z)", "", index.read_text(encoding="utf-8"), flags=re.S)
+    except (OSError, ValueError):
+        return False
+    return any(line.strip() and not line.lstrip().startswith("#") for line in contents.splitlines())
+
+
+def config_root(config, home):
+    root_value = config.get("root")
+    return Path(root_value).expanduser() if isinstance(root_value, str) and root_value else home / "OneAM"
+
+
+def scope_directory(config, root):
+    scope = config.get("default_scope")
+    if not isinstance(scope, str) or not scope or "/" in scope or "\x00" in scope or scope in (".", ".."):
+        scope = "personal"
+    return root / scope
+
+
+def workspace_slug(workspace, root):
+    workspace = workspace.expanduser().resolve()
+    if workspace == root.expanduser().resolve():
+        return "hq"
+    return re.sub(r"[^a-z0-9_-]+", "-", workspace.name.lower()).strip("-")
+
+
+def resolve_handoff(workspace):
+    """Return fresh context and, if absent, an optional Antigravity notice."""
+    home = Path.home()
+    config = load_config(home)
+    return _resolve_handoff(workspace, config, config_root(config, home))
+
+
+def handoff_candidates(workspace, config, root):
+    """Return regular handoffs in descending mtime order and the vault path."""
+    workspace = workspace.expanduser()
+    slug = workspace_slug(workspace, root)
+    vault_path = scope_directory(config, root) / "handoffs" / f"{slug}.md" if slug else None
+    files = []
+    for path in (vault_path, workspace / "handoff.md", workspace / "HANDOFF.md"):
+        if path is None:
+            continue
+        try:
+            info = path.stat()
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode):
+            files.append((path, info))
+    files.sort(key=lambda candidate: candidate[1].st_mtime, reverse=True)
+    return files, vault_path
+
+
+def handoff_drift(candidates, vault_path, chosen):
+    """Return a path that differs from its vault or local counterpart."""
+    files = dict(candidates)
+    if vault_path not in files:
+        return None
+    vault_info = files[vault_path]
+    for local_path, local_info in candidates:
+        if local_path == vault_path or os.path.samestat(vault_info, local_info):
+            continue
+        differs = (abs(local_info.st_mtime - vault_info.st_mtime) > 60
+                   or local_info.st_size != vault_info.st_size)
+        if not differs:
+            try:
+                with vault_path.open("rb") as vault, local_path.open("rb") as local:
+                    for chunk in iter(lambda: vault.read(65536), b""):
+                        if chunk != local.read(len(chunk)):
+                            differs = True
+                            break
+                    else:
+                        differs = bool(local.read(1))
+            except OSError:
+                continue
+        if differs:
+            return vault_path if local_path == chosen else local_path
+    return None
+
+
+def _resolve_handoff(workspace, config, root):
+    index = scope_directory(config, root) / "index.md"
+    max_age = positive_int(config, "handoff_max_age_days", DEFAULT_MAX_AGE_DAYS)
+    max_bytes = positive_int(config, "handoff_max_bytes", DEFAULT_MAX_BYTES)
+    candidates, vault_path = handoff_candidates(workspace, config, root)
+
+    def warning(path):
+        other = handoff_drift(candidates, vault_path, path)
+        if other is None:
+            return ""
+        return f"Предупреждение: найден второй handoff ({other}). Выбран файл ({path}).\n"
+
+    for path, info in candidates:
+        age = max(0, time.time() - info.st_mtime)
+        age_days = age / SECONDS_PER_DAY
+        if age > max_age * SECONDS_PER_DAY:
+            return None, (
+                f"{warning(path)}Handoff устарел ({age_days:.1f} дн.). "
+                f"Обновите его через oneam-handoff. Карта вики: {index}"
+            )
+        oversized = f"Handoff превышает {max_bytes} байт. Сократите его через oneam-handoff. Карта вики: {index}"
+        if info.st_size > max_bytes:
+            return None, warning(path) + oversized
+
+        try:
+            with path.open("rb") as handoff:
+                body = handoff.read(max_bytes + 1)
+            if len(body) > max_bytes:
+                return None, warning(path) + oversized
+            content = body.decode("utf-8")
+        except (OSError, ValueError):
+            continue
+        age_label = f"{age_days:.1f} дн." if age_days >= 1 else f"{age / 3600:.1f} ч"
+        return f"Handoff проекта · возраст {age_label}\nКарта вики: {index}\n{warning(path)}\n{content}", None
+
+    return None, f"Карта вики: {index}" if has_index_entries(index) else None
+
+
+def detect_github_repo(workspace, timeout=1.0):
+    workspace = workspace.expanduser()
+    if not (workspace / ".git").exists():
+        return None
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(workspace), "remote", "get-url", "origin"],
+            timeout=timeout, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, encoding="utf-8", errors="replace",
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    match = GITHUB_REMOTE.fullmatch(result.stdout.strip()) if result.returncode == 0 else None
+    return match.group(1) if match else None
+
+
+def issue_labels(issue):
+    return [
+        label["name"] for label in issue.get("labels") or []
+        if isinstance(label, dict) and isinstance(label.get("name"), str) and label["name"]
+    ]
+
+
+def issue_order(issue):
+    return "from-hq" not in issue_labels(issue), issue["number"]
+
+
+def compact(value, limit):
+    line = " ".join(str(value).split())
+    return line if len(line) <= limit else line[:limit - 1] + "…"
+
+
+def resolve_github_issues(workspace, config=None, root=None):
+    home = Path.home()
+    if config is None:
+        config = load_config(home)
+    if root is None:
+        root = config_root(config, home)
+    if not config.get("session_issues", True):
+        return None
+    if workspace.expanduser().resolve() == root.expanduser().resolve():
+        return None
+    repo = detect_github_repo(workspace)
+    if repo is None:
+        return None
+
+    limit = positive_int(config, "session_issues_limit", 10)
+    timeout = min(positive_int(config, "session_issues_timeout_sec", 3), 5)
+    try:
+        result = subprocess.run(
+            ["gh", "issue", "list", "--repo", repo, "--state", "open", "--limit",
+             str(limit), "--json", "number,title,labels"],
+            timeout=timeout, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, encoding="utf-8",
+            env={**os.environ, "GH_PROMPT_DISABLED": "1"},
+        )
+        if result.returncode:
+            return None
+        issues = json.loads(result.stdout)
+        if not isinstance(issues, list):
+            return None
+        if not issues:
+            return f"GitHub Issues ({repo}): открытых 0"
+        lines = [f"GitHub Issues ({repo}) · открыто {len(issues)}{'+' if len(issues) >= limit else ''}:"]
+        for issue in sorted(issues, key=issue_order):
+            labels = ", ".join(" ".join(label.split()) for label in issue_labels(issue))
+            label_text = f"[{labels}] " if labels else ""
+            lines.append(f"- #{issue['number']} {label_text}{compact(issue['title'], 100)}")
+        return bounded_issues(lines)
+    except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
+def bounded_lines(lines, max_bytes):
+    kept = []
+    size = 0
+    for line in lines:
+        line_size = len(line.encode("utf-8")) + bool(kept)
+        if size + line_size > max_bytes:
+            while kept and size + len("\n…".encode("utf-8")) > max_bytes:
+                size -= len(kept.pop().encode("utf-8")) + bool(kept)
+            kept.append("…")
+            break
+        kept.append(line)
+        size += line_size
+    return "\n".join(kept)
+
+
+def bounded_issues(lines):
+    return bounded_lines(lines, ISSUES_MAX_BYTES)
+
+
+def _ensure_repo_on_path():
+    repo_str = str(REPO_ROOT)
+    if repo_str not in sys.path:
+        sys.path.append(repo_str)
+
+
+def _agent_id(config):
+    raw = os.environ.get("ONEAM_AGENT_ID") or config.get("agent_id")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
+def _bridge_recipients(workspace, config, root):
+    recipients = []
+
+    def add(value):
+        if isinstance(value, str):
+            cleaned = value.strip()
+            if cleaned and cleaned not in recipients:
+                recipients.append(cleaned)
+
+    env_recipient = os.environ.get("ONEAM_BRIDGE_RECIPIENT")
+    if env_recipient:
+        for item in env_recipient.split(","):
+            add(item)
+    configured = config.get("session_bridge_recipients")
+    if isinstance(configured, str):
+        add(configured)
+    elif isinstance(configured, list):
+        for item in configured:
+            add(item)
+    add(_agent_id(config))
+    add(workspace_slug(workspace, root))
+    add("coordinator")
+    return recipients
+
+
+def resolve_bridge_inbox(workspace, config=None, root=None):
+    """Read-only peek at pending/offered session-bridge messages and active STOPs."""
+    home = Path.home()
+    if config is None:
+        config = load_config(home)
+    if root is None:
+        root = config_root(config, home)
+    if not config.get("session_bridge", True):
+        return None
+
+    explicit_db = os.environ.get("ONEAM_BRIDGE_DB")
+    if explicit_db:
+        db_path = Path(explicit_db).expanduser()
+    elif os.environ.get("ONEAM_BRIDGE_DIR"):
+        db_path = Path(os.environ["ONEAM_BRIDGE_DIR"]).expanduser() / "session-bridge.sqlite"
+    else:
+        db_path = home / ".local/share/oneam/bridge/session-bridge.sqlite"
+    if not db_path.is_file():
+        return None
+
+    recipients = _bridge_recipients(workspace, config, root)
+    if not recipients:
+        return None
+    limit = positive_int(config, "session_bridge_limit", 5)
+    now_ms = int(time.time() * 1000)
+
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+        try:
+            placeholders = ",".join("?" for _ in recipients)
+            rows = conn.execute(
+                f"""
+                SELECT id, sender, recipient, kind, summary, state, active_stop
+                FROM messages
+                WHERE recipient IN ({placeholders})
+                  AND (
+                      active_stop = 1
+                      OR (state IN ('queued', 'offered') AND (expires IS NULL OR expires > ?))
+                  )
+                ORDER BY active_stop DESC, priority DESC, seq ASC
+                LIMIT ?
+                """,
+                (*recipients, now_ms, limit + 1),
+            ).fetchall()
+        finally:
+            conn.close()
+    except (OSError, sqlite3.Error):
+        return None
+
+    if not rows:
+        return None
+
+    more = len(rows) > limit
+    shown = rows[:limit]
+    lines = [f"OneAM Bridge · входящих {len(shown)}{'+' if more else ''}:"]
+    for msg_id, sender, recipient, kind, summary, state, active_stop in shown:
+        tag = "STOP" if active_stop else kind
+        lines.append(
+            f"- [{tag}] {msg_id} ({sender} → {recipient}, {state}): {compact(summary, 90)}"
+        )
+    lines.append("Обработка: oneam bridge offer --to <name> && oneam bridge ack <id>")
+    return bounded_lines(lines, BRIDGE_MAX_BYTES)
+
+
+def _select_kanban_projects(projects, workspace, config, root, default_project):
+    active = [p for p in projects if not p.is_archived]
+    by_id = {str(p.id): p for p in active}
+    by_title = {p.title.casefold(): p for p in active}
+    by_ident = {p.identifier.casefold(): p for p in active if p.identifier}
+
+    def match_ref(ref):
+        key = str(ref).strip()
+        if not key:
+            return None
+        return by_id.get(key) or by_title.get(key.casefold()) or by_ident.get(key.casefold())
+
+    configured = config.get("session_kanban_projects")
+    if isinstance(configured, list) and configured:
+        matched = [match_ref(ref) for ref in configured]
+        return [p for p in matched if p is not None]
+
+    explicit_single = config.get("session_kanban_project")
+    if isinstance(explicit_single, str) and explicit_single.strip():
+        found = match_ref(explicit_single)
+        return [found] if found is not None else []
+
+    slug = workspace_slug(workspace, root)
+    if slug == "hq":
+        non_inbox = [p for p in active if p.title.casefold() != "inbox"]
+        return non_inbox or active
+    if slug:
+        found = match_ref(slug)
+        if found is not None:
+            return [found]
+
+    if isinstance(default_project, str) and default_project.strip():
+        found = match_ref(default_project)
+        return [found] if found is not None else []
+    return []
+
+
+def resolve_kanban_inbox(workspace, config=None, root=None):
+    """Fetch compact open Vikunja tasks relevant to the current workspace/agent."""
+    home = Path.home()
+    if config is None:
+        config = load_config(home)
+    if root is None:
+        root = config_root(config, home)
+    if not config.get("session_kanban", True):
+        return None
+
+    _ensure_repo_on_path()
+    try:
+        from kanban.config import load_config as load_kanban_config
+        from kanban.vikunja import VikunjaProvider
+    except Exception:
+        return None
+
+    timeout = min(positive_int(config, "session_kanban_timeout_sec", 2), 4)
+    try:
+        kanban_cfg = load_kanban_config(home=home, timeout_sec=float(timeout))
+    except Exception:
+        return None
+    if not kanban_cfg.base_url or not kanban_cfg.token:
+        return None
+
+    limit = positive_int(config, "session_kanban_limit", 8)
+    agent_id = _agent_id(config)
+    provider = VikunjaProvider(kanban_cfg)
+
+    try:
+        projects = provider.list_projects()
+        selected = _select_kanban_projects(projects, workspace, config, root, kanban_cfg.default_project)
+        if not selected:
+            return None
+
+        tasks = []
+        for project in selected:
+            for task in provider.list_tasks(project.id, done=False):
+                tasks.append((project.title, task))
+    except Exception:
+        return None
+
+    project_names = ", ".join(p.title for p in selected)
+    if not tasks:
+        return f"OneAM Kanban ({project_names}): открытых 0"
+
+    needs_human_cf = kanban_cfg.needs_human_label.casefold()
+
+    def task_order(item):
+        _, task = item
+        text = f"{task.title}\n{task.description}"
+        tags = {m.group(1).casefold() for m in AGENT_TAG_RE.finditer(text)}
+        for_me = bool(agent_id and agent_id.casefold() in tags)
+        needs_human = any(lbl.casefold() == needs_human_cf for lbl in task.labels)
+        return (not for_me, not needs_human, -task.id)
+
+    ordered = sorted(tasks, key=task_order)
+    shown = ordered[:limit]
+    lines = [
+        f"OneAM Kanban ({project_names}) · открыто {len(ordered)}"
+        f"{f' (показано {len(shown)})' if len(ordered) > len(shown) else ''}:"
+    ]
+    multi_project = len(selected) > 1
+    for proj_title, task in shown:
+        prefix = f"[{proj_title}] " if multi_project else ""
+        labels = ", ".join(task.labels)
+        label_text = f"[{labels}] " if labels else ""
+        lines.append(f"- #{task.id} {prefix}{label_text}{compact(task.title, 100)}")
+    return bounded_lines(lines, KANBAN_MAX_BYTES)
+
+
+def resolve_session_context(workspace):
+    home = Path.home()
+    config = load_config(home)
+    root = config_root(config, home)
+    fresh, notice = _resolve_handoff(workspace, config, root)
+    extras = [
+        part
+        for part in (
+            resolve_github_issues(workspace, config, root),
+            resolve_bridge_inbox(workspace, config, root),
+            resolve_kanban_inbox(workspace, config, root),
+        )
+        if part
+    ]
+    return fresh, notice, ("\n\n".join(extras) if extras else None)
