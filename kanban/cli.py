@@ -24,6 +24,44 @@ def _emit(data: Any, *, as_json: bool, text: str | None = None) -> None:
         print(text)
 
 
+def _read_utf8_stdin() -> str:
+    buf = getattr(sys.stdin, "buffer", None)
+    if buf is not None:
+        raw = buf.read()
+        try:
+            return raw.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise KanbanError("validation", f"stdin не является валидным UTF-8: {exc}") from exc
+    return sys.stdin.read().lstrip("\ufeff")
+
+
+def _read_text_arg(
+    inline: str | None,
+    file_path: str | None,
+    *,
+    flag_name: str,
+    file_flag_name: str,
+    allow_stdin: bool = False,
+    default: str | None = None,
+) -> str | None:
+    if inline is not None and file_path is not None:
+        raise KanbanError("validation", f"нельзя одновременно указывать {flag_name} и {file_flag_name}")
+    if file_path is not None:
+        if file_path == "-":
+            return _read_utf8_stdin()
+        try:
+            return Path(file_path).read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise KanbanError("validation", f"не удалось прочитать {file_flag_name} ({file_path}): {exc}") from exc
+    if inline is not None:
+        if allow_stdin and inline == "-":
+            return _read_utf8_stdin()
+        return inline
+    if allow_stdin:
+        return _read_utf8_stdin()
+    return default
+
+
 def _load_provider(args: argparse.Namespace):
     cfg = load_config(
         provider=getattr(args, "provider", None),
@@ -147,10 +185,17 @@ def _cmd_create(args: argparse.Namespace) -> int:
         project = args.project or cfg.default_project
         if not project:
             raise KanbanError("config", "укажите --project или ONEAM_KANBAN_PROJECT")
+        description = _read_text_arg(
+            args.description,
+            args.description_file,
+            flag_name="--description",
+            file_flag_name="--description-file",
+            default="",
+        )
         task = provider.create_task(
             project,
             args.title,
-            description=args.description or "",
+            description=description or "",
             priority=args.priority,
             labels=args.label or None,
             due_date=args.due,
@@ -174,10 +219,17 @@ def _cmd_update(args: argparse.Namespace) -> int:
             done = True
         elif args.open_only:
             done = False
+        description = _read_text_arg(
+            args.description,
+            args.description_file,
+            flag_name="--description",
+            file_flag_name="--description-file",
+            default=None,
+        )
         task = provider.update_task(
             args.task_id,
             title=args.title,
-            description=args.description,
+            description=description,
             done=done,
             priority=args.priority,
             due_date=args.due,
@@ -219,8 +271,14 @@ def _cmd_move(args: argparse.Namespace) -> int:
 def _cmd_comment(args: argparse.Namespace) -> int:
     def _inner() -> int:
         _, provider = _load_provider(args)
-        text = args.text if args.text is not None else sys.stdin.read()
-        comment = provider.add_comment(args.task_id, text)
+        text = _read_text_arg(
+            args.text,
+            args.text_file,
+            flag_name="--text",
+            file_flag_name="--text-file",
+            allow_stdin=True,
+        )
+        comment = provider.add_comment(args.task_id, text or "")
         _emit(
             {"ok": True, "comment": comment.to_dict()},
             as_json=args.json,
@@ -234,10 +292,17 @@ def _cmd_comment(args: argparse.Namespace) -> int:
 def _cmd_needs_human(args: argparse.Namespace) -> int:
     def _inner() -> int:
         _, provider = _load_provider(args)
+        comment = _read_text_arg(
+            args.comment,
+            args.comment_file,
+            flag_name="--comment",
+            file_flag_name="--comment-file",
+            default=None,
+        )
         task = provider.set_needs_human(
             args.task_id,
             active=not args.clear,
-            comment=args.comment,
+            comment=comment,
             bucket=args.bucket,
         )
         state = "снята" if args.clear else "поставлена"
@@ -270,21 +335,30 @@ def _cmd_report(args: argparse.Namespace) -> int:
 
 
 def _cmd_pii_check(args: argparse.Namespace) -> int:
-    text = args.text if args.text is not None else sys.stdin.read()
-    findings = check_pii({"text": text})
-    payload = {
-        "ok": not findings,
-        "clean": not findings,
-        "findings": [f.to_dict() for f in findings],
-    }
-    if args.json:
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-    elif not findings:
-        print("CLEAN: PII и секреты не обнаружены")
-    else:
-        for f in findings:
-            print(f"BLOCKED [{f.rule}] {f.reason} ({f.masked})")
-    return 0 if not findings else 2
+    def _inner() -> int:
+        text = _read_text_arg(
+            args.text,
+            args.text_file,
+            flag_name="--text",
+            file_flag_name="--text-file",
+            allow_stdin=True,
+        )
+        findings = check_pii({"text": text or ""})
+        payload = {
+            "ok": not findings,
+            "clean": not findings,
+            "findings": [f.to_dict() for f in findings],
+        }
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        elif not findings:
+            print("CLEAN: PII и секреты не обнаружены")
+        else:
+            for f in findings:
+                print(f"BLOCKED [{f.rule}] {f.reason} ({f.masked})")
+        return 0 if not findings else 2
+
+    return _run_safe(args, _inner)
 
 
 def _cmd_webhook_handle(args: argparse.Namespace) -> int:
@@ -377,7 +451,8 @@ def register_kanban_subparser(commands: argparse._SubParsersAction) -> None:
     p_create = sub.add_parser("create", help="создать задачу (с фильтром утечек)")
     p_create.add_argument("--project", help="ID, identifier или имя проекта")
     p_create.add_argument("--title", required=True)
-    p_create.add_argument("--description", default="")
+    p_create.add_argument("--description", default=None)
+    p_create.add_argument("--description-file", help="путь к UTF-8 файлу с описанием (или '-' для stdin)")
     p_create.add_argument("--priority", type=int, default=0)
     p_create.add_argument("--label", action="append", default=[])
     p_create.add_argument("--due", help="срок в ISO-8601")
@@ -389,6 +464,7 @@ def register_kanban_subparser(commands: argparse._SubParsersAction) -> None:
     p_update.add_argument("task_id", type=int)
     p_update.add_argument("--title")
     p_update.add_argument("--description")
+    p_update.add_argument("--description-file", help="путь к UTF-8 файлу с описанием (или '-' для stdin)")
     u_state = p_update.add_mutually_exclusive_group()
     u_state.add_argument("--done", action="store_true")
     u_state.add_argument("--open", dest="open_only", action="store_true")
@@ -409,7 +485,8 @@ def register_kanban_subparser(commands: argparse._SubParsersAction) -> None:
 
     p_comment = sub.add_parser("comment", help="добавить комментарий к задаче (с фильтром утечек)")
     p_comment.add_argument("task_id", type=int)
-    p_comment.add_argument("--text", help="текст комментария (иначе stdin)")
+    p_comment.add_argument("--text", help="текст комментария ('-' или без флага — UTF-8 stdin)")
+    p_comment.add_argument("--text-file", "--file", dest="text_file", help="путь к UTF-8 файлу с комментарием (или '-' для stdin)")
     p_comment.add_argument("--json", action="store_true")
     p_comment.set_defaults(run=_cmd_comment)
 
@@ -417,6 +494,7 @@ def register_kanban_subparser(commands: argparse._SubParsersAction) -> None:
     p_nh.add_argument("task_id", type=int)
     p_nh.add_argument("--clear", action="store_true", help="снять метку")
     p_nh.add_argument("--comment", help="опциональный комментарий")
+    p_nh.add_argument("--comment-file", help="путь к UTF-8 файлу с комментарием (или '-' для stdin)")
     p_nh.add_argument("--bucket", help="опционально перенести в колонку (например, 'Ждёт человека')")
     p_nh.add_argument("--json", action="store_true")
     p_nh.set_defaults(run=_cmd_needs_human)
@@ -430,7 +508,8 @@ def register_kanban_subparser(commands: argparse._SubParsersAction) -> None:
     p_report.set_defaults(run=_cmd_report)
 
     p_pii = sub.add_parser("check-text", help="проверить текст через фильтр утечек")
-    p_pii.add_argument("--text", help="текст для проверки (иначе stdin)")
+    p_pii.add_argument("--text", help="текст для проверки ('-' или без флага — UTF-8 stdin)")
+    p_pii.add_argument("--text-file", "--file", dest="text_file", help="путь к UTF-8 файлу для проверки (или '-' для stdin)")
     p_pii.add_argument("--json", action="store_true")
     p_pii.set_defaults(run=_cmd_pii_check)
 

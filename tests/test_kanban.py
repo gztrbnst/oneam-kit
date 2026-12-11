@@ -451,6 +451,154 @@ class TestVikunjaProviderAndCli(unittest.TestCase):
         payload = json.loads(bad.stdout)
         self.assertEqual(payload["error"]["category"], "pii-blocked")
 
+    def test_cli_multiline_text_files_and_utf8_bom_stdin(self) -> None:
+        env = dict(os.environ)
+        env["ONEAM_KANBAN_URL"] = self.url
+        env["ONEAM_KANBAN_TOKEN"] = "test-secret-token"
+
+        multiline_report = "Отчёт о выполнении (worker-dev, 2026-12-11):\n1. git pull — OK\n2. unittest — 93/93 OK\n"
+        multiline_desc = "Строка 1: контекст\nСтрока 2: критерий готовности (jira APP-777)"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            report_file = tmp_dir / "report.md"
+            desc_file = tmp_dir / "desc.md"
+            nh_file = tmp_dir / "nh.md"
+            # UTF-8 with BOM (as PowerShell Set-Content/Out-File often writes on Windows)
+            report_file.write_bytes(b"\xef\xbb\xbf" + multiline_report.encode("utf-8"))
+            desc_file.write_text(multiline_desc, encoding="utf-8")
+            nh_file.write_text("Уточнение:\nстрока 2 по ticket #55555", encoding="utf-8")
+
+            # 1. create --description-file
+            created = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO / "bin/oneam"),
+                    "kanban",
+                    "create",
+                    "--project",
+                    "Work",
+                    "--title",
+                    "Многострочная задача",
+                    "--description-file",
+                    str(desc_file),
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(created.returncode, 0, created.stderr)
+            created_task = json.loads(created.stdout)["task"]
+            self.assertEqual(created_task["description"], multiline_desc)
+            task_id = str(created_task["id"])
+
+            # 2. comment --text-file (with UTF-8 BOM and multiple lines)
+            c_file = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO / "bin/oneam"),
+                    "kanban",
+                    "comment",
+                    task_id,
+                    "--text-file",
+                    str(report_file),
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(c_file.returncode, 0, c_file.stderr)
+            c_file_text = json.loads(c_file.stdout)["comment"]["text"]
+            self.assertEqual(c_file_text, multiline_report.strip())
+            self.assertFalse(c_file_text.startswith("\ufeff"))
+
+            # 3. comment --text - (UTF-8 BOM via stdin)
+            c_stdin = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO / "bin/oneam"),
+                    "kanban",
+                    "comment",
+                    task_id,
+                    "--text",
+                    "-",
+                    "--json",
+                ],
+                input=b"\xef\xbb\xbf" + multiline_report.encode("utf-8"),
+                capture_output=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(c_stdin.returncode, 0, c_stdin.stderr.decode("utf-8", errors="replace"))
+            c_stdin_text = json.loads(c_stdin.stdout.decode("utf-8"))["comment"]["text"]
+            self.assertEqual(c_stdin_text, multiline_report.strip())
+
+            # 4. needs-human --comment-file
+            nh_res = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO / "bin/oneam"),
+                    "kanban",
+                    "needs-human",
+                    task_id,
+                    "--comment-file",
+                    str(nh_file),
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(nh_res.returncode, 0, nh_res.stderr)
+            comments = self.provider.list_comments(int(task_id))
+            self.assertEqual(comments[-1].text, "Уточнение:\nстрока 2 по ticket #55555")
+
+            # 5. conflict between --text and --text-file -> validation error
+            conflict = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO / "bin/oneam"),
+                    "kanban",
+                    "comment",
+                    task_id,
+                    "--text",
+                    "inline",
+                    "--text-file",
+                    str(report_file),
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(conflict.returncode, 1)
+            self.assertEqual(json.loads(conflict.stdout)["error"]["category"], "validation")
+
+            # 6. check-text --text-file
+            pii_ok = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO / "bin/oneam"),
+                    "kanban",
+                    "check-text",
+                    "--text-file",
+                    str(report_file),
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(pii_ok.returncode, 0, pii_ok.stderr)
+            self.assertTrue(json.loads(pii_ok.stdout)["clean"])
+
 
 class TestKanbanWebhookToBridge(unittest.TestCase):
     def test_webhook_event_enqueues_and_deduplicates(self) -> None:

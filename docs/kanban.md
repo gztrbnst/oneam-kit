@@ -52,6 +52,12 @@ oneam kanban update 42 --priority 3
 oneam kanban move 42 --bucket "В работе"
 oneam kanban comment 42 --text "Правка подготовлена по jira APP-42"
 
+# Многострочные тексты (надёжно на Windows без обрезки шеллом, UTF-8 / UTF-8-BOM):
+oneam kanban comment 42 --text-file report.md
+oneam kanban comment 42 --text - < report.md
+oneam kanban create --project Work --title "Задача" --description-file body.md
+oneam kanban needs-human 42 --comment-file question.md
+
 # Передача вопроса человеку и снятие ожидания
 oneam kanban needs-human 42 --bucket "Ждёт человека" --comment "Уточнить формат ответа по ticket #12345"
 oneam kanban needs-human 42 --clear
