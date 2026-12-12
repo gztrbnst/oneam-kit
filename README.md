@@ -78,7 +78,10 @@ oneam bridge ack --to dev-1 --id <msg_id>
 oneam bridge send --from coord-1 --to dev-1 --kind stop --message "Ждём уточнение требований"
 oneam bridge stops --to dev-1 --json
 oneam bridge cancel --actor coord-1 --id <stop_id> --reason "Уточнение получено"
+oneam bridge serve --host 127.0.0.1 --port 8766 --token "$ONEAM_BRIDGE_TOKEN"
+oneam bridge health --url http://127.0.0.1:8766 --token "$ONEAM_BRIDGE_TOKEN" --json
 ```
+Для межмашинного моста запустите `oneam bridge serve` на хосте-хабе (вне loopback обязателен `ONEAM_BRIDGE_TOKEN`), а на удалённой машине задайте `~/.config/oneam/bridge.env` (`ONEAM_BRIDGE_URL`, `ONEAM_BRIDGE_TOKEN`) — все команды `oneam bridge` и `SessionStart` автоматически начнут работать через HTTP API.
 Для интеграции с опциональным внешним CLI-мостом `oneam-bridge` (если он установлен отдельно и доступен в `PATH` или через `ONEAM_BRIDGE_BIN`) предусмотрены подкоманды `oneam bridge ext-pull` и `oneam bridge ext-push`.
 
 ### Канбан и фильтр утечек (`oneam kanban`)

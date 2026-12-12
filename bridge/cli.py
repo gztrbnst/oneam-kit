@@ -9,6 +9,14 @@ from pathlib import Path
 import sys
 
 from .ext_adapter import pull_from_oneam_bridge, push_to_oneam_bridge
+from .http_transport import (
+    DEFAULT_HTTP_HOST,
+    DEFAULT_HTTP_PORT,
+    RemoteSessionBridge,
+    load_remote_config,
+    serve_bridge,
+    strip_url_credentials,
+)
 from .store import (
     DEFAULT_BUDGET,
     DEFAULT_SESSION_TTL_SEC,
@@ -16,12 +24,21 @@ from .store import (
     VALID_KINDS,
     BridgeError,
     SessionBridge,
+    default_db_path,
     format_delivery_context,
 )
 
 
-def _open_bridge(args: argparse.Namespace) -> SessionBridge:
-    return SessionBridge(db_path=args.db)
+def _open_bridge(args: argparse.Namespace) -> SessionBridge | RemoteSessionBridge:
+    if getattr(args, "db", None) is not None:
+        return SessionBridge(db_path=args.db)
+    remote_cfg = load_remote_config(
+        url=getattr(args, "url", None),
+        token=getattr(args, "token", None),
+    )
+    if remote_cfg.url:
+        return RemoteSessionBridge(remote_cfg)
+    return SessionBridge(db_path=None)
 
 
 def _emit(payload: object, *, as_json: bool) -> int:
@@ -148,6 +165,65 @@ def cmd_cancel(args: argparse.Namespace) -> int:
     return _emit(record, as_json=args.json)
 
 
+def cmd_health(args: argparse.Namespace) -> int:
+    try:
+        bridge = _open_bridge(args)
+        if isinstance(bridge, RemoteSessionBridge):
+            remote_status = bridge.health()
+            return _emit(
+                {
+                    "ok": bool(remote_status.get("ok", True)),
+                    "mode": "http",
+                    "url": strip_url_credentials(bridge.base_url),
+                    "token_configured": bool(bridge.token),
+                    "remote": remote_status,
+                },
+                as_json=args.json,
+            )
+        db = args.db if getattr(args, "db", None) is not None else default_db_path()
+        bridge.list_sessions(include_stale=False)
+        return _emit(
+            {
+                "ok": True,
+                "mode": "sqlite",
+                "db": str(db),
+            },
+            as_json=args.json,
+        )
+    except (BridgeError, OSError) as err:
+        return _fail(err, as_json=args.json)
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    try:
+        cfg = load_remote_config(token=args.token)
+        server = serve_bridge(
+            host=args.host,
+            port=args.port,
+            db_path=args.db,
+            token=cfg.token,
+        )
+    except (BridgeError, OSError) as err:
+        return _fail(err, as_json=args.json)
+
+    bound_host, bound_port = server.server_address[:2]
+    info = {
+        "ok": True,
+        "service": "oneam-bridge",
+        "listening": f"http://{bound_host}:{bound_port}",
+        "auth_required": bool(cfg.token),
+        "db": str(args.db or default_db_path()),
+    }
+    print(json.dumps(info, ensure_ascii=False), flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
 def cmd_ext_pull(args: argparse.Namespace) -> int:
     try:
         bridge = _open_bridge(args)
@@ -179,12 +255,17 @@ def cmd_ext_push(args: argparse.Namespace) -> int:
 
 
 def _add_db_and_json(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--db", type=Path, help="путь к SQLite-файлу session-bridge")
+    parser.add_argument("--db", type=Path, help="путь к локальному SQLite-файлу session-bridge")
+    parser.add_argument("--url", help="URL удалённого HTTP bridge (или ONEAM_BRIDGE_URL)")
+    parser.add_argument("--token", help="Bearer-токен удалённого HTTP bridge (или ONEAM_BRIDGE_TOKEN)")
     parser.add_argument("--json", action="store_true", help="компактный JSON-вывод")
 
 
 def register_bridge_subparser(subparsers: argparse._SubParsersAction) -> None:
-    bridge_parser = subparsers.add_parser("bridge", help="межсессионная шина session-bridge 2.0 (SQLite + опциональный oneam-bridge)")
+    bridge_parser = subparsers.add_parser(
+        "bridge",
+        help="межсессионная шина session-bridge 2.0 (SQLite + HTTP-мост + опциональный oneam-bridge)",
+    )
     bridge_sub = bridge_parser.add_subparsers(dest="bridge_command", required=True)
 
     reg = bridge_sub.add_parser("register", help="зарегистрировать или обновить heartbeat сессии")
@@ -250,7 +331,22 @@ def register_bridge_subparser(subparsers: argparse._SubParsersAction) -> None:
     cnc.add_argument("--reason", required=True, help="причина отмены")
     cnc.set_defaults(run=cmd_cancel)
 
-    apull = bridge_sub.add_parser("ext-pull", help="импортировать handoff-задачи из опционального oneam-bridge в очередь")
+    hlth = bridge_sub.add_parser("health", help="проверить доступность локального или удалённого HTTP bridge")
+    _add_db_and_json(hlth)
+    hlth.set_defaults(run=cmd_health)
+
+    srv = bridge_sub.add_parser("serve", help="запустить HTTP-сервер session-bridge 2.0 для межмашинного моста")
+    srv.add_argument("--host", default=DEFAULT_HTTP_HOST, help=f"адрес прослушивания (по умолчанию {DEFAULT_HTTP_HOST})")
+    srv.add_argument("--port", type=int, default=DEFAULT_HTTP_PORT, help=f"порт (по умолчанию {DEFAULT_HTTP_PORT})")
+    srv.add_argument("--db", type=Path, help="путь к SQLite-файлу session-bridge")
+    srv.add_argument("--token", help="Bearer-токен авторизации (или ONEAM_BRIDGE_TOKEN; обязателен вне loopback)")
+    srv.add_argument("--json", action="store_true", help="компактный JSON-вывод")
+    srv.set_defaults(run=cmd_serve)
+
+    apull = bridge_sub.add_parser(
+        "ext-pull",
+        help="импортировать handoff-задачи из опционального oneam-bridge в очередь",
+    )
     _add_db_and_json(apull)
     apull.add_argument("--to", required=True, help="ID получателя в локальной шине")
     apull.add_argument("--direction", help="фильтр направления (например external_to_local)")
@@ -258,7 +354,10 @@ def register_bridge_subparser(subparsers: argparse._SubParsersAction) -> None:
     apull.add_argument("--limit", type=int, default=20)
     apull.set_defaults(run=cmd_ext_pull)
 
-    apush = bridge_sub.add_parser("ext-push", help="отправить задачу в опциональный oneam-bridge")
+    apush = bridge_sub.add_parser(
+        "ext-push",
+        help="отправить задачу в опциональный oneam-bridge",
+    )
     _add_db_and_json(apush)
     apush.add_argument("--direction", required=True, help="направление (например local_to_worker)")
     apush.add_argument("--title", required=True)

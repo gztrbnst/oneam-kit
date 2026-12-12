@@ -680,6 +680,56 @@ class SessionBridge:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def peek_inbox(
+        self,
+        recipients: list[str],
+        *,
+        limit: int = 5,
+        now: int | None = None,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Read-only peek at pending/offered messages and active STOPs for SessionStart."""
+        cleaned: list[str] = []
+        for item in recipients:
+            if isinstance(item, str):
+                candidate = item.strip()
+                if candidate and _IDENT_RE.fullmatch(candidate) and candidate not in cleaned:
+                    cleaned.append(candidate)
+        if not cleaned:
+            return [], False
+        if not isinstance(limit, int) or limit <= 0:
+            raise BridgeError("limit должен быть положительным целым")
+        ts = _now_ms(now)
+        placeholders = ",".join("?" for _ in cleaned)
+        with self._transaction() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT id, sender, recipient, kind, summary, state, active_stop
+                FROM messages
+                WHERE recipient IN ({placeholders})
+                  AND (
+                      active_stop = 1
+                      OR (state IN ('queued', 'offered') AND (expires IS NULL OR expires > ?))
+                  )
+                ORDER BY active_stop DESC, priority DESC, seq ASC
+                LIMIT ?
+                """,
+                (*cleaned, ts, limit + 1),
+            ).fetchall()
+        has_more = len(rows) > limit
+        items = [
+            {
+                "id": row["id"],
+                "sender": row["sender"],
+                "recipient": row["recipient"],
+                "kind": row["kind"],
+                "summary": row["summary"],
+                "state": row["state"],
+                "active_stop": bool(row["active_stop"]),
+            }
+            for row in rows[:limit]
+        ]
+        return items, has_more
+
     def reserve_wake(self, recipient: str, *, retry: bool = False, now: int | None = None) -> str | None:
         if not _IDENT_RE.fullmatch(recipient or ""):
             raise BridgeError("некорректный recipient")

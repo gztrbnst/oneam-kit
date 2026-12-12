@@ -325,7 +325,49 @@ def resolve_bridge_inbox(workspace, config=None, root=None):
     if not config.get("session_bridge", True):
         return None
 
+    recipients = _bridge_recipients(workspace, config, root)
+    if not recipients:
+        return None
+    limit = positive_int(config, "session_bridge_limit", 5)
+
     explicit_db = os.environ.get("ONEAM_BRIDGE_DB")
+    shown = []
+    more = False
+
+    if not explicit_db:
+        _ensure_repo_on_path()
+        try:
+            from bridge.http_transport import RemoteSessionBridge, load_remote_config
+
+            timeout = min(positive_int(config, "session_bridge_timeout_sec", 2), 4)
+            remote_cfg = load_remote_config(home=home, timeout_sec=float(timeout))
+            if remote_cfg.url:
+                items, more = RemoteSessionBridge(remote_cfg).peek_inbox(recipients, limit=limit)
+                if not items:
+                    return None
+                shown = [
+                    (
+                        item.get("id", ""),
+                        item.get("sender", ""),
+                        item.get("recipient", ""),
+                        item.get("kind", "task"),
+                        item.get("summary", ""),
+                        item.get("state", "queued"),
+                        1 if item.get("active_stop") else 0,
+                    )
+                    for item in items
+                ]
+                lines = [f"OneAM Bridge · входящих {len(shown)}{'+' if more else ''}:"]
+                for msg_id, sender, recipient, kind, summary, state, active_stop in shown:
+                    tag = "STOP" if active_stop else kind
+                    lines.append(
+                        f"- [{tag}] {msg_id} ({sender} → {recipient}, {state}): {compact(summary, 90)}"
+                    )
+                lines.append("Обработка: oneam bridge offer --to <name> && oneam bridge ack --to <name> --id <id>")
+                return bounded_lines(lines, BRIDGE_MAX_BYTES)
+        except Exception:
+            return None
+
     if explicit_db:
         db_path = Path(explicit_db).expanduser()
     elif os.environ.get("ONEAM_BRIDGE_DIR"):
@@ -335,10 +377,6 @@ def resolve_bridge_inbox(workspace, config=None, root=None):
     if not db_path.is_file():
         return None
 
-    recipients = _bridge_recipients(workspace, config, root)
-    if not recipients:
-        return None
-    limit = positive_int(config, "session_bridge_limit", 5)
     now_ms = int(time.time() * 1000)
 
     try:

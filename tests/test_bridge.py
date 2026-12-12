@@ -11,6 +11,12 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
 from bridge.ext_adapter import pull_from_oneam_bridge, push_to_oneam_bridge
+from bridge.http_transport import (
+    BridgeRemoteConfig,
+    RemoteSessionBridge,
+    load_remote_config,
+    serve_bridge,
+)
 from bridge.store import BridgeError, SessionBridge, format_delivery_context, wake_body
 
 
@@ -275,6 +281,7 @@ class SessionBridgeUnitTests(unittest.TestCase):
         try:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
             self.assertEqual(version, SCHEMA_VERSION)
+            # Simulate legacy DB with user_version=0 and existing data
             conn.execute("PRAGMA user_version = 0")
             conn.commit()
         finally:
@@ -325,6 +332,160 @@ class SessionBridgeCliTests(unittest.TestCase):
             acked = run_cli("ack", "--to", "dev-cli", "--id", msg_id)
             self.assertEqual(acked.returncode, 0, acked.stderr)
             self.assertEqual(json.loads(acked.stdout)["state"], "delivered-to-context")
+
+
+class SessionBridgeHttpTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tmp.name) / "bridge-http.sqlite"
+        self.token = "test-secret-token-42"
+        self.server = serve_bridge(
+            host="127.0.0.1",
+            port=0,
+            db_path=self.db_path,
+            token=self.token,
+        )
+        self.port = self.server.server_address[1]
+        self.url = f"http://127.0.0.1:{self.port}"
+        import threading
+
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+        self.tmp.cleanup()
+
+    def test_non_loopback_requires_token(self):
+        with self.assertRaises(BridgeError):
+            serve_bridge(host="0.0.0.0", port=0, db_path=self.db_path, token=None)
+
+    def test_auth_rejects_missing_or_wrong_token(self):
+        unauth = RemoteSessionBridge(url=self.url, token=None)
+        self.assertTrue(unauth.health()["ok"])
+        with self.assertRaises(BridgeError) as ctx:
+            unauth.list_sessions()
+        self.assertIn("401", str(ctx.exception))
+
+        wrong = RemoteSessionBridge(url=self.url, token="wrong-token-value")
+        with self.assertRaises(BridgeError) as ctx2:
+            wrong.list_sessions()
+        self.assertIn("401", str(ctx2.exception))
+        self.assertNotIn("wrong-token-value", str(ctx2.exception))
+
+    def test_remote_roundtrip_and_cli_over_http(self):
+        client = RemoteSessionBridge(url=self.url, token=self.token)
+        self.assertTrue(client.health()["ok"])
+
+        reg = client.register_session("worker-node", harness="codex", role="worker", workspace="/tmp/ws")
+        self.assertEqual(reg["session_id"], "worker-node")
+        sessions = client.list_sessions()
+        self.assertEqual([s["session_id"] for s in sessions], ["worker-node"])
+
+        # Hub (local SQLite) sends to remote spoke
+        local = SessionBridge(db_path=self.db_path)
+        sent = local.enqueue(
+            sender="hub-node",
+            recipient="worker-node",
+            message="Проверить синхронизацию",
+            summary="Синхронизация",
+            kind="task",
+        )
+
+        # Remote spoke peeks inbox without mutating state
+        items, has_more = client.peek_inbox(["worker-node"], limit=5)
+        self.assertFalse(has_more)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["id"], sent["id"])
+        self.assertEqual(items[0]["state"], "queued")
+
+        # Remote spoke offers and acks
+        offered = client.offer("worker-node")
+        self.assertEqual(len(offered), 1)
+        self.assertEqual(offered[0]["id"], sent["id"])
+        acked = client.acknowledge("worker-node", sent["id"], evidence={"note": "done"})
+        self.assertEqual(acked["state"], "delivered-to-context")
+
+        # Remote spoke sends STOP back to hub and then cancels it
+        stop_rec = client.enqueue(sender="worker-node", recipient="hub-node", message="Пауза", kind="stop")
+        self.assertEqual(len(client.active_stops("hub-node")), 1)
+        self.assertEqual(len(client.status("worker-node", recipient="hub-node")), 1)
+        cancelled = client.cancel("worker-node", stop_rec["id"], "Возобновлено")
+        self.assertEqual(cancelled["state"], "cancelled")
+        self.assertEqual(len(client.active_stops("hub-node")), 0)
+
+        # CLI over HTTP via env vars
+        cli_env = {
+            **os.environ,
+            "ONEAM_BRIDGE_URL": self.url,
+            "ONEAM_BRIDGE_TOKEN": self.token,
+            "ONEAM_SESSION_ID": "worker-node",
+        }
+        cli_env.pop("ONEAM_BRIDGE_DB", None)
+        cli_env.pop("ONEAM_BRIDGE_DIR", None)
+
+        def run_http_cli(*args):
+            return subprocess.run(
+                [sys.executable, str(REPO / "bin/oneam"), "bridge", *args, "--json"],
+                capture_output=True,
+                text=True,
+                env=cli_env,
+                check=False,
+            )
+
+        hlth = run_http_cli("health")
+        self.assertEqual(hlth.returncode, 0, hlth.stderr)
+        self.assertEqual(json.loads(hlth.stdout)["mode"], "http")
+
+        sent_cli = run_http_cli("send", "--to", "hub-node", "--message", "Привет с воркера", "--summary", "От воркера")
+        self.assertEqual(sent_cli.returncode, 0, sent_cli.stderr)
+        msg_id = json.loads(sent_cli.stdout)["id"]
+        # Hub sees it directly in local SQLite
+        hub_msgs = local.offer("hub-node")
+        self.assertEqual([m["id"] for m in hub_msgs], [msg_id])
+
+    def test_load_remote_config_and_session_start_remote_inbox(self):
+        fake_home = Path(self.tmp.name) / "home"
+        cfg_dir = fake_home / ".config/oneam"
+        cfg_dir.mkdir(parents=True)
+        (cfg_dir / "bridge.env").write_text(
+            f"ONEAM_BRIDGE_URL={self.url}\nONEAM_BRIDGE_TOKEN={self.token}\n",
+            encoding="utf-8",
+        )
+        cfg = load_remote_config(home=fake_home, env={})
+        self.assertEqual(cfg.url, self.url)
+        self.assertEqual(cfg.token, self.token)
+
+        local = SessionBridge(db_path=self.db_path)
+        local.enqueue(sender="hub-node", recipient="worker-node", message="Задача для воркера", summary="Тест HTTP inbox")
+
+        sys.path.insert(0, str(REPO / "adapters"))
+        import handoff as handoff_mod
+
+        old_env = {k: os.environ.get(k) for k in ("ONEAM_BRIDGE_URL", "ONEAM_BRIDGE_TOKEN", "ONEAM_BRIDGE_DB", "ONEAM_AGENT_ID")}
+        try:
+            os.environ["ONEAM_BRIDGE_URL"] = self.url
+            os.environ["ONEAM_BRIDGE_TOKEN"] = self.token
+            os.environ["ONEAM_AGENT_ID"] = "worker-node"
+            os.environ.pop("ONEAM_BRIDGE_DB", None)
+            text = handoff_mod.resolve_bridge_inbox(fake_home, config={"session_bridge": True}, root=fake_home)
+            self.assertIsNotNone(text)
+            self.assertIn("Тест HTTP inbox", text)
+            self.assertIn("hub-node → worker-node", text)
+
+            # Unreachable bridge fails open (returns None)
+            os.environ["ONEAM_BRIDGE_URL"] = "http://127.0.0.1:1"
+            self.assertIsNone(
+                handoff_mod.resolve_bridge_inbox(fake_home, config={"session_bridge": True, "session_bridge_timeout_sec": 1}, root=fake_home)
+            )
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
 
 if __name__ == "__main__":
