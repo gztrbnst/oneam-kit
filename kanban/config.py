@@ -13,6 +13,9 @@ from urllib.parse import urlsplit, urlunsplit
 DEFAULT_PROVIDER = "vikunja"
 DEFAULT_TIMEOUT_SEC = 30.0
 DEFAULT_NEEDS_HUMAN_LABEL = "needs-human"
+DEFAULT_WEBHOOK_FILTER_MODE = "targeted"
+DEFAULT_WEBHOOK_TTL_SEC = 86400
+VALID_WEBHOOK_FILTER_MODES = ("targeted", "strict", "all")
 
 _PROVIDER_KEYS = ("ONEAM_KANBAN_PROVIDER",)
 _URL_KEYS = ("ONEAM_KANBAN_URL", "VIKUNJA_URL")
@@ -20,6 +23,8 @@ _TOKEN_KEYS = ("ONEAM_KANBAN_TOKEN", "VIKUNJA_TOKEN", "VIKUNJA_API_TOKEN")
 _PROJECT_KEYS = ("ONEAM_KANBAN_PROJECT", "VIKUNJA_PROJECT")
 _LABEL_KEYS = ("ONEAM_KANBAN_NEEDS_HUMAN_LABEL",)
 _WEBHOOK_SECRET_KEYS = ("ONEAM_KANBAN_WEBHOOK_SECRET", "VIKUNJA_WEBHOOK_SECRET")
+_WEBHOOK_FILTER_KEYS = ("ONEAM_KANBAN_WEBHOOK_FILTER",)
+_WEBHOOK_TTL_KEYS = ("ONEAM_KANBAN_WEBHOOK_TTL_SEC",)
 _TIMEOUT_KEYS = ("ONEAM_KANBAN_TIMEOUT",)
 
 _SECRET_SANITIZE_RE = re.compile(
@@ -98,6 +103,8 @@ class KanbanConfig:
     default_project: str | None = None
     needs_human_label: str = DEFAULT_NEEDS_HUMAN_LABEL
     webhook_secret: str | None = None
+    webhook_filter_mode: str = DEFAULT_WEBHOOK_FILTER_MODE
+    webhook_ttl_sec: int = DEFAULT_WEBHOOK_TTL_SEC
     timeout_sec: float = DEFAULT_TIMEOUT_SEC
 
     def safe_dict(self) -> dict[str, Any]:
@@ -108,6 +115,8 @@ class KanbanConfig:
             "default_project": self.default_project,
             "needs_human_label": self.needs_human_label,
             "webhook_secret_configured": bool(self.webhook_secret),
+            "webhook_filter_mode": self.webhook_filter_mode,
+            "webhook_ttl_sec": self.webhook_ttl_sec,
             "timeout_sec": self.timeout_sec,
         }
 
@@ -165,6 +174,18 @@ def _parse_timeout(raw: Any, default: float = DEFAULT_TIMEOUT_SEC) -> float:
     return value
 
 
+def _parse_nonneg_int(raw: Any, default: int, field: str) -> int:
+    if raw is None or raw == "":
+        return default
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise KanbanError("config", f"некорректный {field}: {raw!r}") from exc
+    if value < 0:
+        raise KanbanError("config", f"{field} должен быть >= 0")
+    return value
+
+
 def load_config(
     *,
     provider: str | None = None,
@@ -173,6 +194,8 @@ def load_config(
     default_project: str | None = None,
     needs_human_label: str | None = None,
     webhook_secret: str | None = None,
+    webhook_filter_mode: str | None = None,
+    webhook_ttl_sec: int | None = None,
     timeout_sec: float | None = None,
     env: Mapping[str, str] | None = None,
     home: Path | None = None,
@@ -240,6 +263,32 @@ def load_config(
         or (str(json_values["webhook_secret"]).strip() if isinstance(json_values.get("webhook_secret"), str) else None)
     )
 
+    resolved_filter_mode = (
+        webhook_filter_mode
+        or _first_nonempty(active_env, _WEBHOOK_FILTER_KEYS)
+        or _first_nonempty(file_values, _WEBHOOK_FILTER_KEYS)
+        or (
+            str(json_values["webhook_filter_mode"]).strip()
+            if isinstance(json_values.get("webhook_filter_mode"), str)
+            else None
+        )
+        or DEFAULT_WEBHOOK_FILTER_MODE
+    ).lower()
+    if resolved_filter_mode not in VALID_WEBHOOK_FILTER_MODES:
+        raise KanbanError(
+            "config",
+            f"некорректный webhook_filter_mode={resolved_filter_mode!r}; допустимы {VALID_WEBHOOK_FILTER_MODES}",
+        )
+
+    raw_webhook_ttl: Any = webhook_ttl_sec
+    if raw_webhook_ttl is None:
+        raw_webhook_ttl = (
+            _first_nonempty(active_env, _WEBHOOK_TTL_KEYS)
+            or _first_nonempty(file_values, _WEBHOOK_TTL_KEYS)
+            or json_values.get("webhook_ttl_sec")
+        )
+    resolved_webhook_ttl = _parse_nonneg_int(raw_webhook_ttl, DEFAULT_WEBHOOK_TTL_SEC, "webhook_ttl_sec")
+
     raw_timeout: Any = timeout_sec
     if raw_timeout is None:
         raw_timeout = (
@@ -256,5 +305,7 @@ def load_config(
         default_project=resolved_project,
         needs_human_label=resolved_label,
         webhook_secret=resolved_secret,
+        webhook_filter_mode=resolved_filter_mode,
+        webhook_ttl_sec=resolved_webhook_ttl,
         timeout_sec=resolved_timeout,
     )

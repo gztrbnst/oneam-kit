@@ -19,6 +19,7 @@ from .http_transport import (
 )
 from .store import (
     DEFAULT_BUDGET,
+    DEFAULT_OFFER_LIMIT,
     DEFAULT_SESSION_TTL_SEC,
     VALID_HARNESSES,
     VALID_KINDS,
@@ -114,7 +115,12 @@ def cmd_send(args: argparse.Namespace) -> int:
 def cmd_offer(args: argparse.Namespace) -> int:
     try:
         bridge = _open_bridge(args)
-        messages = bridge.offer(args.to, budget=args.budget)
+        messages = bridge.offer(
+            args.to,
+            budget=args.budget,
+            sender=args.sender,
+            limit=args.limit,
+        )
         stops = bridge.active_stops(args.to)
     except (BridgeError, OSError) as err:
         return _fail(err, as_json=args.json)
@@ -158,8 +164,16 @@ def cmd_status(args: argparse.Namespace) -> int:
 def cmd_cancel(args: argparse.Namespace) -> int:
     try:
         bridge = _open_bridge(args)
-        actor = _resolve_actor(args.actor)
-        record = bridge.cancel(actor, args.id, args.reason)
+        if args.sender:
+            reason = args.reason or "bulk cancel"
+            record = bridge.cancel_bulk(sender=args.sender, recipient=args.to, reason=reason)
+        else:
+            if not args.id:
+                raise BridgeError("укажите --id <message_id> или --sender <sender>")
+            if not args.reason:
+                raise BridgeError("для отмены сообщения по --id требуется --reason")
+            actor = _resolve_actor(args.actor)
+            record = bridge.cancel(actor, args.id, args.reason)
     except (BridgeError, OSError) as err:
         return _fail(err, as_json=args.json)
     return _emit(record, as_json=args.json)
@@ -301,6 +315,8 @@ def register_bridge_subparser(subparsers: argparse._SubParsersAction) -> None:
     off = bridge_sub.add_parser("offer", help="выдать ожидающие сообщения для получателя")
     _add_db_and_json(off)
     off.add_argument("--to", required=True, help="ID получателя")
+    off.add_argument("--from", dest="sender", help="фильтр по ID отправителя")
+    off.add_argument("--limit", type=int, default=DEFAULT_OFFER_LIMIT, help=f"максимум сообщений (по умолчанию {DEFAULT_OFFER_LIMIT})")
     off.add_argument("--budget", type=int, default=DEFAULT_BUDGET)
     off.add_argument("--context-only", action="store_true", help="вывести только отформатированный BRIDGE-CONTEXT")
     off.set_defaults(run=cmd_offer)
@@ -324,11 +340,14 @@ def register_bridge_subparser(subparsers: argparse._SubParsersAction) -> None:
     st.add_argument("--id", help="фильтр по ID сообщения")
     st.set_defaults(run=cmd_status)
 
-    cnc = bridge_sub.add_parser("cancel", help="явно отменить собственное сообщение или STOP")
+    cnc = bridge_sub.add_parser("cancel", help="явно отменить собственное сообщение, STOP или массово очистить очередь по --sender")
     _add_db_and_json(cnc)
     cnc.add_argument("--actor", "--from", dest="actor", help="ID отправителя (или из ONEAM_SESSION_ID)")
-    cnc.add_argument("--id", required=True, help="ID сообщения")
-    cnc.add_argument("--reason", required=True, help="причина отмены")
+    cnc_target = cnc.add_mutually_exclusive_group(required=True)
+    cnc_target.add_argument("--id", help="ID одиночного сообщения")
+    cnc_target.add_argument("--sender", help="массово отменить активные сообщения указанного отправителя")
+    cnc.add_argument("--to", help="фильтр получателя (для массовой отмены по --sender)")
+    cnc.add_argument("--reason", help="причина отмены (обязательна для --id; для --sender по умолчанию 'bulk cancel')")
     cnc.set_defaults(run=cmd_cancel)
 
     hlth = bridge_sub.add_parser("health", help="проверить доступность локального или удалённого HTTP bridge")

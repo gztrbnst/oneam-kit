@@ -646,7 +646,12 @@ class TestKanbanWebhookToBridge(unittest.TestCase):
                         "event_name": "task.updated",
                         "time": "2026-12-11T03:05:00Z",
                         "data": {
-                            "task": {"id": 55, "title": "Задача #55", "done": False, "updated": "2026-12-11T03:05:00Z"},
+                            "task": {
+                                "id": 55,
+                                "title": "Задача #55 [agent:coordinator]",
+                                "done": False,
+                                "updated": "2026-12-11T03:05:00Z",
+                            },
                             "doer": {"username": "owner"},
                         },
                     }
@@ -683,6 +688,65 @@ class TestKanbanWebhookToBridge(unittest.TestCase):
                     {"event_name": "task.updated", "data": {"task": {"id": "not-a-number"}}},
                     bridge,
                 )
+
+    def test_webhook_filter_modes_and_ttl(self) -> None:
+        from datetime import datetime, timezone
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = SessionBridge(db_path=Path(tmp) / "bridge.db")
+            fixed_now = datetime(2026, 12, 13, 0, 0, 0, tzinfo=timezone.utc)
+
+            plain_created = {
+                "event_name": "task.created",
+                "time": "2026-12-13T00:00:00Z",
+                "data": {"task": {"id": 101, "title": "Импорт задачи без тега"}},
+            }
+            res_ignored = handle_webhook_event(plain_created, bridge, default_recipient="hub-node", now=fixed_now)
+            self.assertEqual(res_ignored["action"], "ignored")
+            self.assertEqual(bridge.offer("hub-node"), [])
+
+            nh_updated = {
+                "event_name": "task.updated",
+                "time": "2026-12-13T00:01:00Z",
+                "data": {
+                    "task": {
+                        "id": 102,
+                        "title": "Нужен человек",
+                        "labels": [{"title": "needs-human"}],
+                        "updated": "2026-12-13T00:01:00Z",
+                    }
+                },
+            }
+            res_nh = handle_webhook_event(nh_updated, bridge, default_recipient="hub-node", ttl_sec=3600, now=fixed_now)
+            self.assertEqual(res_nh["action"], "enqueued")
+            self.assertEqual(res_nh["recipient"], "hub-node")
+            self.assertEqual(res_nh["expires_at"], "2026-12-13T01:00:00Z")
+            self.assertIsNotNone(res_nh["message"]["expires"])
+
+            comment_ev = {
+                "event_name": "task.comment.created",
+                "time": "2026-12-13T00:02:00Z",
+                "data": {
+                    "task": {"id": 103, "title": "Комментарий"},
+                    "comment": {"id": 9, "comment": "Проверь пожалуйста"},
+                },
+            }
+            res_strict = handle_webhook_event(
+                comment_ev, bridge, default_recipient="hub-node", filter_mode="strict", now=fixed_now
+            )
+            self.assertEqual(res_strict["action"], "ignored")
+
+            res_targeted = handle_webhook_event(
+                comment_ev, bridge, default_recipient="hub-node", filter_mode="targeted", now=fixed_now
+            )
+            self.assertEqual(res_targeted["action"], "enqueued")
+
+            res_all = handle_webhook_event(
+                plain_created, bridge, default_recipient="hub-node", filter_mode="all", ttl_sec=0, now=fixed_now
+            )
+            self.assertEqual(res_all["action"], "enqueued")
+            self.assertIsNone(res_all["expires_at"])
+            self.assertIsNone(res_all["message"]["expires"])
 
 
 if __name__ == "__main__":

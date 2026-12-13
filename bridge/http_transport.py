@@ -14,7 +14,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
-from .store import DEFAULT_BUDGET, DEFAULT_SESSION_TTL_SEC, BridgeError, SessionBridge
+from .store import DEFAULT_BUDGET, DEFAULT_OFFER_LIMIT, DEFAULT_SESSION_TTL_SEC, BridgeError, SessionBridge
 
 DEFAULT_HTTP_HOST = "127.0.0.1"
 DEFAULT_HTTP_PORT = 8766
@@ -308,12 +308,17 @@ class RemoteSessionBridge:
         recipient: str,
         *,
         budget: int = DEFAULT_BUDGET,
+        sender: str | None = None,
+        limit: int = DEFAULT_OFFER_LIMIT,
         now: int | None = None,
     ) -> list[dict[str, Any]]:
+        body: dict[str, Any] = {"recipient": recipient, "budget": budget, "limit": limit}
+        if sender is not None:
+            body["sender"] = sender
         payload = self._request(
             "POST",
             "/v1/messages/offer",
-            body={"recipient": recipient, "budget": budget},
+            body=body,
         )
         messages = payload.get("messages") if isinstance(payload, dict) else None
         return messages if isinstance(messages, list) else []
@@ -370,6 +375,19 @@ class RemoteSessionBridge:
             "/v1/messages/cancel",
             body={"actor": actor, "message_id": message_id, "reason": reason},
         )
+
+    def cancel_bulk(
+        self,
+        *,
+        sender: str,
+        recipient: str | None = None,
+        reason: str = "bulk cancel",
+        now: int | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"sender": sender, "reason": reason}
+        if recipient is not None:
+            body["recipient"] = recipient
+        return self._request("POST", "/v1/messages/cancel", body=body)
 
     def peek_inbox(
         self,
@@ -534,7 +552,12 @@ def serve_bridge(
                 if route == "/v1/messages/offer":
                     recipient = str(payload.get("recipient") or "")
                     budget = int(payload.get("budget") or DEFAULT_BUDGET)
-                    messages = bridge.offer(recipient, budget=budget)
+                    sender = payload.get("sender")
+                    if sender is not None:
+                        sender = str(sender)
+                    raw_limit = payload.get("limit")
+                    limit = DEFAULT_OFFER_LIMIT if raw_limit is None else int(raw_limit)
+                    messages = bridge.offer(recipient, budget=budget, sender=sender, limit=limit)
                     stops = bridge.active_stops(recipient)
                     self._send_json(200, {"messages": messages, "stops": stops})
                     return
@@ -547,6 +570,17 @@ def serve_bridge(
                     self._send_json(200, record)
                     return
                 if route == "/v1/messages/cancel":
+                    if payload.get("sender") and not payload.get("message_id"):
+                        recipient = payload.get("recipient")
+                        if recipient is not None:
+                            recipient = str(recipient)
+                        record = bridge.cancel_bulk(
+                            sender=str(payload.get("sender") or ""),
+                            recipient=recipient,
+                            reason=str(payload.get("reason") or "bulk cancel"),
+                        )
+                        self._send_json(200, record)
+                        return
                     record = bridge.cancel(
                         str(payload.get("actor") or ""),
                         str(payload.get("message_id") or ""),

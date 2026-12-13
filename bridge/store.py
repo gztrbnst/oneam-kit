@@ -16,6 +16,8 @@ import uuid
 
 MAX_MESSAGE_LENGTH = 12000
 DEFAULT_BUDGET = 12000
+DEFAULT_OFFER_LIMIT = 20
+MAX_OFFER_LIMIT = 200
 OFFER_RETRY_MS = 60_000
 DEFAULT_SESSION_TTL_SEC = 3600
 
@@ -489,10 +491,16 @@ class SessionBridge:
         recipient: str,
         *,
         budget: int = DEFAULT_BUDGET,
+        sender: str | None = None,
+        limit: int = DEFAULT_OFFER_LIMIT,
         now: int | None = None,
     ) -> list[dict[str, Any]]:
         if not _IDENT_RE.fullmatch(recipient or ""):
             raise BridgeError("некорректный recipient")
+        if sender is not None and not _IDENT_RE.fullmatch(sender or ""):
+            raise BridgeError("некорректный sender")
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1 or limit > MAX_OFFER_LIMIT:
+            raise BridgeError(f"limit должен быть целым числом от 1 до {MAX_OFFER_LIMIT}")
         ts = _now_ms(now)
         remaining = int(budget)
 
@@ -500,20 +508,21 @@ class SessionBridge:
             self._expire(conn, ts)
             conn.execute(
                 "UPDATE messages SET state='queued', offered=NULL "
-                "WHERE recipient=? AND state='offered' AND offered < ? "
+                "WHERE recipient=? AND (? IS NULL OR sender=?) AND state='offered' AND offered < ? "
                 "AND superseded_by IS NULL AND cancelled IS NULL",
-                (recipient, ts - OFFER_RETRY_MS),
+                (recipient, sender, sender, ts - OFFER_RETRY_MS),
             )
             self._expire(conn, ts)
             rows = conn.execute(
-                "SELECT * FROM messages WHERE recipient=? AND state IN ('queued', 'needs-review') "
+                "SELECT * FROM messages WHERE recipient=? AND (? IS NULL OR sender=?) "
+                "AND state IN ('queued', 'needs-review') "
                 "ORDER BY priority DESC, seq ASC",
-                (recipient,),
+                (recipient, sender, sender),
             ).fetchall()
 
             offered: list[dict[str, Any]] = []
             for row in rows:
-                if len(offered) >= 20:
+                if len(offered) >= limit:
                     break
                 raw_body = row["body"] or ""
                 if row["state"] == "needs-review":
@@ -575,6 +584,48 @@ class SessionBridge:
         meta = _row_metadata(updated)
         assert meta is not None
         return meta
+
+    def cancel_bulk(
+        self,
+        *,
+        sender: str,
+        recipient: str | None = None,
+        reason: str = "bulk cancel",
+        now: int | None = None,
+    ) -> dict[str, Any]:
+        """Cancel all pending/offered/needs-review messages from a given sender (optionally scoped to recipient)."""
+        if not _IDENT_RE.fullmatch(sender or ""):
+            raise BridgeError("требуется корректный sender")
+        if recipient is not None and not _IDENT_RE.fullmatch(recipient or ""):
+            raise BridgeError("некорректный recipient")
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > 500:
+            raise BridgeError("требуется явная причина отмены (1..500 символов)")
+        ts = _now_ms(now)
+        with self._transaction() as conn:
+            rows = conn.execute(
+                "SELECT id FROM messages "
+                "WHERE sender=? AND (? IS NULL OR recipient=?) "
+                "AND state IN ('queued', 'needs-review', 'offered') "
+                "AND cancelled IS NULL "
+                "ORDER BY seq ASC",
+                (sender, recipient, recipient),
+            ).fetchall()
+            ids = [row["id"] for row in rows]
+            if ids:
+                placeholders = ",".join("?" for _ in ids)
+                conn.execute(
+                    f"UPDATE messages SET state='cancelled', cancelled=?, active_stop=0, body=NULL "
+                    f"WHERE id IN ({placeholders})",
+                    (ts, *ids),
+                )
+        return {
+            "ok": True,
+            "sender": sender,
+            "recipient": recipient,
+            "reason": reason.strip(),
+            "cancelled_count": len(ids),
+            "cancelled_ids": ids,
+        }
 
     def status(
         self,
@@ -668,6 +719,48 @@ class SessionBridge:
         meta = _row_metadata(updated)
         assert meta is not None
         return meta
+
+    def cancel_bulk(
+        self,
+        *,
+        sender: str,
+        recipient: str | None = None,
+        reason: str = "bulk cancel",
+        now: int | None = None,
+    ) -> dict[str, Any]:
+        """Cancel all pending/offered/needs-review messages from a given sender (optionally scoped to recipient)."""
+        if not _IDENT_RE.fullmatch(sender or ""):
+            raise BridgeError("требуется корректный sender")
+        if recipient is not None and not _IDENT_RE.fullmatch(recipient or ""):
+            raise BridgeError("некорректный recipient")
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > 500:
+            raise BridgeError("требуется явная причина отмены (1..500 символов)")
+        ts = _now_ms(now)
+        with self._transaction() as conn:
+            rows = conn.execute(
+                "SELECT id FROM messages "
+                "WHERE sender=? AND (? IS NULL OR recipient=?) "
+                "AND state IN ('queued', 'needs-review', 'offered') "
+                "AND cancelled IS NULL "
+                "ORDER BY seq ASC",
+                (sender, recipient, recipient),
+            ).fetchall()
+            ids = [row["id"] for row in rows]
+            if ids:
+                placeholders = ",".join("?" for _ in ids)
+                conn.execute(
+                    f"UPDATE messages SET state='cancelled', cancelled=?, active_stop=0, body=NULL "
+                    f"WHERE id IN ({placeholders})",
+                    (ts, *ids),
+                )
+        return {
+            "ok": True,
+            "sender": sender,
+            "recipient": recipient,
+            "reason": reason.strip(),
+            "cancelled_count": len(ids),
+            "cancelled_ids": ids,
+        }
 
     def active_stops(self, recipient: str) -> list[dict[str, Any]]:
         if not _IDENT_RE.fullmatch(recipient or ""):

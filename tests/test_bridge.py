@@ -302,6 +302,39 @@ class SessionBridgeUnitTests(unittest.TestCase):
         with self.assertRaises(BridgeError):
             self.bridge.list_sessions(now=1600)
 
+    def test_offer_sender_limit_bypasses_hol_and_cancel_bulk(self):
+        for i in range(25):
+            self.bridge.enqueue(
+                sender="kanban-webhook",
+                recipient="hub-node",
+                message=f"Webhook #{i}",
+                summary=f"WH {i}",
+                idempotency_key=f"wh-{i}",
+                now=1000 + i,
+            )
+        worker_msg = self.bridge.enqueue(
+            sender="worker-node",
+            recipient="hub-node",
+            message="Reply from worker-node",
+            summary="Reply",
+            idempotency_key="worker-reply-1",
+            now=2000,
+        )
+
+        only_worker = self.bridge.offer("hub-node", sender="worker-node", limit=5, now=3000)
+        self.assertEqual([m["id"] for m in only_worker], [worker_msg["id"]])
+
+        limited = self.bridge.offer("hub-node", sender="kanban-webhook", limit=3, now=3000)
+        self.assertEqual(len(limited), 3)
+
+        bulk = self.bridge.cancel_bulk(sender="kanban-webhook", recipient="hub-node", reason="cleanup spam", now=4000)
+        self.assertTrue(bulk["ok"])
+        self.assertEqual(bulk["cancelled_count"], 25)
+
+        self.assertEqual(self.bridge.offer("hub-node", sender="kanban-webhook", now=5000), [])
+        worker_status = self.bridge.status("worker-node", message_id=worker_msg["id"], now=5000)
+        self.assertEqual(worker_status[0]["state"], "offered")
+
 
 class SessionBridgeCliTests(unittest.TestCase):
     def test_cli_end_to_end(self):
@@ -332,6 +365,17 @@ class SessionBridgeCliTests(unittest.TestCase):
             acked = run_cli("ack", "--to", "dev-cli", "--id", msg_id)
             self.assertEqual(acked.returncode, 0, acked.stderr)
             self.assertEqual(json.loads(acked.stdout)["state"], "delivered-to-context")
+
+            for i in range(4):
+                s = run_cli("send", "--to", "dev-cli", "--message", f"Noise {i}", "--summary", f"N{i}")
+                self.assertEqual(s.returncode, 0, s.stderr)
+            limited_offer = run_cli("offer", "--to", "dev-cli", "--from", "coord-cli", "--limit", "2")
+            self.assertEqual(limited_offer.returncode, 0, limited_offer.stderr)
+            self.assertEqual(len(json.loads(limited_offer.stdout)["messages"]), 2)
+
+            bulk_res = run_cli("cancel", "--sender", "coord-cli", "--to", "dev-cli", "--reason", "cleanup")
+            self.assertEqual(bulk_res.returncode, 0, bulk_res.stderr)
+            self.assertEqual(json.loads(bulk_res.stdout)["cancelled_count"], 4)
 
 
 class SessionBridgeHttpTests(unittest.TestCase):
@@ -445,6 +489,14 @@ class SessionBridgeHttpTests(unittest.TestCase):
         # Hub sees it directly in local SQLite
         hub_msgs = local.offer("hub-node")
         self.assertEqual([m["id"] for m in hub_msgs], [msg_id])
+
+        local.enqueue(sender="kanban-webhook", recipient="worker-node", message="Noise 1")
+        local.enqueue(sender="kanban-webhook", recipient="worker-node", message="Noise 2")
+        direct = local.enqueue(sender="hub-node", recipient="worker-node", message="Direct task")
+        filtered = client.offer("worker-node", sender="hub-node", limit=1)
+        self.assertEqual([m["id"] for m in filtered], [direct["id"]])
+        bulk_http = client.cancel_bulk(sender="kanban-webhook", recipient="worker-node", reason="http cleanup")
+        self.assertEqual(bulk_http["cancelled_count"], 2)
 
     def test_load_remote_config_and_session_start_remote_inbox(self):
         fake_home = Path(self.tmp.name) / "home"

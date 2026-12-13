@@ -10,7 +10,7 @@ from typing import Any
 
 from bridge.store import SessionBridge
 
-from .config import KanbanError, load_config
+from .config import VALID_WEBHOOK_FILTER_MODES, KanbanError, load_config
 from .pii import check_pii
 from .provider import format_report_markdown
 from .vikunja import create_provider
@@ -363,7 +363,11 @@ def _cmd_pii_check(args: argparse.Namespace) -> int:
 
 def _cmd_webhook_handle(args: argparse.Namespace) -> int:
     def _inner() -> int:
-        cfg = load_config(webhook_secret=args.secret)
+        cfg = load_config(
+            webhook_secret=args.secret,
+            webhook_filter_mode=args.filter_mode,
+            webhook_ttl_sec=args.ttl,
+        )
         raw = Path(args.file).read_bytes() if args.file else sys.stdin.buffer.read()
         if not verify_signature(raw, args.signature, cfg.webhook_secret):
             raise KanbanError("auth", "неверная HMAC-подпись webhook")
@@ -378,6 +382,8 @@ def _cmd_webhook_handle(args: argparse.Namespace) -> int:
             bridge,
             default_recipient=args.recipient,
             needs_human_label=cfg.needs_human_label,
+            filter_mode=cfg.webhook_filter_mode,
+            ttl_sec=cfg.webhook_ttl_sec,
         )
         _emit(
             result,
@@ -391,7 +397,11 @@ def _cmd_webhook_handle(args: argparse.Namespace) -> int:
 
 def _cmd_webhook_serve(args: argparse.Namespace) -> int:
     def _inner() -> int:
-        cfg = load_config(webhook_secret=args.secret)
+        cfg = load_config(
+            webhook_secret=args.secret,
+            webhook_filter_mode=args.filter_mode,
+            webhook_ttl_sec=args.ttl,
+        )
         server = serve_webhook(
             host=args.host,
             port=args.port,
@@ -399,8 +409,14 @@ def _cmd_webhook_serve(args: argparse.Namespace) -> int:
             default_recipient=args.recipient,
             secret=cfg.webhook_secret,
             needs_human_label=cfg.needs_human_label,
+            filter_mode=cfg.webhook_filter_mode,
+            ttl_sec=cfg.webhook_ttl_sec,
         )
-        print(f"OneAM kanban webhook listening on http://{args.host}:{args.port}", file=sys.stderr)
+        print(
+            f"OneAM kanban webhook listening on http://{args.host}:{args.port} "
+            f"(filter={cfg.webhook_filter_mode}, ttl={cfg.webhook_ttl_sec}s)",
+            file=sys.stderr,
+        )
         try:
             server.serve_forever()
         except KeyboardInterrupt:
@@ -519,6 +535,16 @@ def register_kanban_subparser(commands: argparse._SubParsersAction) -> None:
     p_wh.add_argument("--db", help="путь к SQLite-базе session-bridge")
     p_wh.add_argument("--signature", help="заголовок X-Vikunja-Signature")
     p_wh.add_argument("--secret", help="секрет HMAC (перекрывает ONEAM_KANBAN_WEBHOOK_SECRET)")
+    p_wh.add_argument(
+        "--filter-mode",
+        choices=VALID_WEBHOOK_FILTER_MODES,
+        help="режим фильтрации событий (targeted/strict/all; по умолчанию targeted или ONEAM_KANBAN_WEBHOOK_FILTER)",
+    )
+    p_wh.add_argument(
+        "--ttl",
+        type=int,
+        help="TTL webhook-уведомлений в секундах (0 = без TTL; по умолчанию 86400 или ONEAM_KANBAN_WEBHOOK_TTL_SEC)",
+    )
     p_wh.add_argument("--json", action="store_true")
     p_wh.set_defaults(run=_cmd_webhook_handle)
 
@@ -528,4 +554,14 @@ def register_kanban_subparser(commands: argparse._SubParsersAction) -> None:
     p_ws.add_argument("--recipient", default="coordinator")
     p_ws.add_argument("--db", help="путь к SQLite-базе session-bridge")
     p_ws.add_argument("--secret", help="секрет HMAC (перекрывает ONEAM_KANBAN_WEBHOOK_SECRET)")
+    p_ws.add_argument(
+        "--filter-mode",
+        choices=VALID_WEBHOOK_FILTER_MODES,
+        help="режим фильтрации событий (targeted/strict/all; по умолчанию targeted или ONEAM_KANBAN_WEBHOOK_FILTER)",
+    )
+    p_ws.add_argument(
+        "--ttl",
+        type=int,
+        help="TTL webhook-уведомлений в секундах (0 = без TTL; по умолчанию 86400 или ONEAM_KANBAN_WEBHOOK_TTL_SEC)",
+    )
     p_ws.set_defaults(run=_cmd_webhook_serve)
