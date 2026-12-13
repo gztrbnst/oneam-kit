@@ -80,7 +80,7 @@ def _create_test_vault(root: Path) -> Path:
         encoding="utf-8",
     )
     (vault / "work/handoffs/secret.md").write_text("# Work secret\nТолько для работы.\n", encoding="utf-8")
-    (vault / "work/wiki/internal.md").write_text("# Internal Work\nНе должно утечь.\n", encoding="utf-8")
+    (vault / "work/wiki/internal.md").write_text("# Internal 1C\nНе должно утечь.\n", encoding="utf-8")
     return vault
 
 
@@ -182,7 +182,7 @@ class McpToolsAndHttpTests(unittest.TestCase):
             self.assertEqual(err_ctx.exception.code, "path-forbidden")
 
             # 3. search_wiki searches only personal/
-            search = call_mcp_tool("oneam_search_wiki", {"query": "Internal Work"}, ctx)
+            search = call_mcp_tool("oneam_search_wiki", {"query": "Internal 1C"}, ctx)
             self.assertEqual(search["total_matches"], 0)
             search_ok = call_mcp_tool("oneam_search_wiki", {"query": "MCP-сервер"}, ctx)
             self.assertEqual(search_ok["total_matches"], 1)
@@ -206,15 +206,15 @@ class McpToolsAndHttpTests(unittest.TestCase):
             sent = call_mcp_tool(
                 "oneam_bridge_send",
                 {
-                    "to": "hub-node",
-                    "summary": "Задача для hub-node",
+                    "to": "rig",
+                    "summary": "Задача для rig",
                     "message": f"Проверь ключ {_FAKE_ANTHROPIC_KEY}",
                 },
                 ctx,
             )
             self.assertTrue(sent["ok"])
             bridge = SessionBridge(base / "bridge.sqlite")
-            offered = bridge.offer("hub-node")
+            offered = bridge.offer("rig")
             self.assertEqual(len(offered), 1)
             self.assertNotIn(_FAKE_ANTHROPIC_KEY, offered[0]["message"])
             self.assertIn("[REDACTED]", offered[0]["message"])
@@ -237,7 +237,14 @@ class McpToolsAndHttpTests(unittest.TestCase):
                 create_mcp_http_server(ctx, host="0.0.0.0", port=0, token=None)
 
             token = "test-mcp-bearer-secret"
-            server = create_mcp_http_server(ctx, host="127.0.0.1", port=0, token=token)
+            from mcp_server.oauth import McpOAuthStore
+            server = create_mcp_http_server(
+                ctx,
+                host="127.0.0.1",
+                port=0,
+                token=token,
+                oauth_store=McpOAuthStore(base / "oauth.sqlite"),
+            )
             port = server.server_address[1]
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
@@ -320,6 +327,190 @@ class McpToolsAndHttpTests(unittest.TestCase):
                 structured = body["result"]["structuredContent"]
                 self.assertTrue(structured["ok"])
                 self.assertEqual(structured["source"], "gemini-web")
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=3)
+
+    def test_mcp_oauth21_pkce_full_flow(self) -> None:
+        import base64
+        import hashlib
+        from urllib.parse import parse_qs, urlencode, urlsplit
+        from urllib.request import HTTPRedirectHandler, build_opener
+        from mcp_server.oauth import McpOAuthStore
+
+        class _NoRedirect(HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            vault = _create_test_vault(base)
+            ctx = McpVaultContext(
+                home=base,
+                vault_root=vault,
+                personal_dir=vault / "personal",
+                inbox_dir=base / "inbox",
+                bridge_db=base / "bridge.sqlite",
+                env={},
+                kanban_factory=lambda: _FakeKanbanProvider(),
+            )
+            secret_token = "owner-secret-token-for-oauth"
+            server = create_mcp_http_server(
+                ctx,
+                host="127.0.0.1",
+                port=0,
+                token=secret_token,
+                public_url="https://mcp.example.test",
+                oauth_store=McpOAuthStore(base / "oauth.sqlite"),
+            )
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                base_url = f"http://127.0.0.1:{port}"
+
+                # 1. 401 includes WWW-Authenticate pointing to resource_metadata
+                req_401 = Request(
+                    f"{base_url}/mcp",
+                    data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(HTTPError) as err:
+                    urlopen(req_401, timeout=5)
+                self.assertEqual(err.exception.code, 401)
+                www_auth = err.exception.headers.get("WWW-Authenticate", "")
+                self.assertIn("https://mcp.example.test/.well-known/oauth-protected-resource", www_auth)
+                err.exception.close()
+
+                # 2. Protected resource & authorization server discovery (including /mcp variants)
+                for path in (
+                    "/.well-known/oauth-protected-resource",
+                    "/.well-known/oauth-protected-resource/mcp",
+                ):
+                    with urlopen(f"{base_url}{path}", timeout=5) as resp:
+                        meta = json.loads(resp.read().decode("utf-8"))
+                        self.assertEqual(meta["resource"], "https://mcp.example.test/mcp")
+                        self.assertEqual(meta["authorization_servers"], ["https://mcp.example.test"])
+
+                for path in (
+                    "/.well-known/oauth-authorization-server",
+                    "/.well-known/oauth-authorization-server/mcp",
+                    "/mcp/.well-known/oauth-authorization-server",
+                    "/.well-known/openid-configuration/mcp",
+                ):
+                    with urlopen(f"{base_url}{path}", timeout=5) as resp:
+                        as_meta = json.loads(resp.read().decode("utf-8"))
+                        self.assertEqual(as_meta["issuer"], "https://mcp.example.test")
+                        self.assertEqual(as_meta["authorization_endpoint"], "https://mcp.example.test/oauth/authorize")
+                        self.assertEqual(as_meta["token_endpoint"], "https://mcp.example.test/oauth/token")
+                        self.assertEqual(as_meta["registration_endpoint"], "https://mcp.example.test/oauth/register")
+                        self.assertIn("S256", as_meta["code_challenge_methods_supported"])
+
+                # 3. Dynamic Client Registration (RFC 7591)
+                redirect_uri = "https://gemini.google.com/oauth/callback"
+                reg_req = Request(
+                    f"{base_url}/oauth/register",
+                    data=json.dumps({
+                        "client_name": "Gemini Web",
+                        "redirect_uris": [redirect_uri],
+                        "token_endpoint_auth_method": "none",
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urlopen(reg_req, timeout=5) as resp:
+                    self.assertEqual(resp.status, 201)
+                    reg = json.loads(resp.read().decode("utf-8"))
+                client_id = reg["client_id"]
+
+                # 4. PKCE S256 challenge + GET /oauth/authorize
+                verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk-extra-entropy-1234"
+                challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+                auth_params = {
+                    "response_type": "code",
+                    "client_id": client_id,
+                    "redirect_uri": redirect_uri,
+                    "state": "st-42",
+                    "code_challenge": challenge,
+                    "code_challenge_method": "S256",
+                    "scope": "mcp",
+                }
+                with urlopen(f"{base_url}/oauth/authorize?{urlencode(auth_params)}", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    html_page = resp.read().decode("utf-8")
+                    self.assertIn("Gemini Web", html_page)
+
+                # 5. Wrong owner secret -> 403
+                no_redir = build_opener(_NoRedirect)
+                bad_form = urlencode({**auth_params, "secret": "wrong-secret"}).encode("utf-8")
+                with self.assertRaises(HTTPError) as err:
+                    no_redir.open(Request(f"{base_url}/oauth/authorize", data=bad_form, headers={"Content-Type": "application/x-www-form-urlencoded"}))
+                self.assertEqual(err.exception.code, 403)
+                err.exception.close()
+
+                # 6. Correct owner secret -> 302 with code & state
+                ok_form = urlencode({**auth_params, "secret": secret_token}).encode("utf-8")
+                with self.assertRaises(HTTPError) as redir:
+                    no_redir.open(Request(f"{base_url}/oauth/authorize", data=ok_form, headers={"Content-Type": "application/x-www-form-urlencoded"}))
+                self.assertEqual(redir.exception.code, 302)
+                location = redir.exception.headers.get("Location", "")
+                redir.exception.close()
+                qs = parse_qs(urlsplit(location).query)
+                self.assertEqual(qs["state"][0], "st-42")
+                auth_code = qs["code"][0]
+
+                # 7. Wrong PKCE verifier -> 400
+                bad_tok = urlencode({
+                    "grant_type": "authorization_code",
+                    "code": auth_code,
+                    "redirect_uri": redirect_uri,
+                    "client_id": client_id,
+                    "code_verifier": "wrong-verifier",
+                }).encode("utf-8")
+                with self.assertRaises(HTTPError) as err:
+                    urlopen(Request(f"{base_url}/oauth/token", data=bad_tok, headers={"Content-Type": "application/x-www-form-urlencoded"}))
+                self.assertEqual(err.exception.code, 400)
+                err.exception.close()
+
+                # 8. Valid PKCE exchange -> access_token + refresh_token
+                tok_form = urlencode({
+                    "grant_type": "authorization_code",
+                    "code": auth_code,
+                    "redirect_uri": redirect_uri,
+                    "client_id": client_id,
+                    "code_verifier": verifier,
+                }).encode("utf-8")
+                with urlopen(Request(f"{base_url}/oauth/token", data=tok_form, headers={"Content-Type": "application/x-www-form-urlencoded"}), timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    tok = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(tok["token_type"], "Bearer")
+                access_token = tok["access_token"]
+                refresh_token = tok["refresh_token"]
+
+                # 9. Call /mcp with OAuth access_token
+                mcp_req = Request(
+                    f"{base_url}/mcp",
+                    data=json.dumps({"jsonrpc": "2.0", "id": 10, "method": "tools/list"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {access_token}"},
+                    method="POST",
+                )
+                with urlopen(mcp_req, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    tools_body = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(len(tools_body["result"]["tools"]), 6)
+
+                # 10. Refresh token rotation
+                ref_form = urlencode({
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh_token,
+                    "client_id": client_id,
+                }).encode("utf-8")
+                with urlopen(Request(f"{base_url}/oauth/token", data=ref_form, headers={"Content-Type": "application/x-www-form-urlencoded"}), timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    ref_tok = json.loads(resp.read().decode("utf-8"))
+                self.assertNotEqual(ref_tok["access_token"], access_token)
             finally:
                 server.shutdown()
                 server.server_close()

@@ -43,7 +43,13 @@ def cmd_mcp_serve(args: argparse.Namespace) -> int:
             f"(scope=personal, tools={len(MCP_TOOLS)}, auth={'bearer' if cfg.token else 'none'})",
             file=sys.stderr,
         )
-        serve_mcp(ctx, host=cfg.host, port=cfg.port, token=cfg.token)
+        serve_mcp(
+            ctx,
+            host=cfg.host,
+            port=cfg.port,
+            token=cfg.token,
+            public_url=args.public_url or cfg.public_url,
+        )
     except ValueError as exc:
         print(f"OneAM mcp serve: {exc}", file=sys.stderr)
         return 2
@@ -82,6 +88,7 @@ def register_mcp_subparser(subparsers: argparse._SubParsersAction) -> None:
     serve_parser.add_argument("--host", default=None, help=f"адрес привязки (по умолчанию {DEFAULT_MCP_HOST})")
     serve_parser.add_argument("--port", type=int, default=None, help=f"порт (по умолчанию {DEFAULT_MCP_PORT})")
     serve_parser.add_argument("--token", default=None, help="Bearer-токен (или ONEAM_MCP_TOKEN / ~/.config/oneam/mcp.env)")
+    serve_parser.add_argument("--public-url", default=None, help="внешний HTTPS URL для OAuth metadata (или ONEAM_MCP_PUBLIC_URL)")
     serve_parser.add_argument("--vault", type=Path, default=None, help="переопределить путь к vault OneAM")
     serve_parser.add_argument("--inbox", type=Path, default=None, help="переопределить каталог push-inbox")
     serve_parser.add_argument("--bridge-db", type=Path, default=None, help="переопределить путь к session-bridge.sqlite")
