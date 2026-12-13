@@ -229,12 +229,16 @@ def create_mcp_http_server(
             payload: Any,
             *,
             extra_headers: Mapping[str, str] | None = None,
+            close: bool = False,
         ) -> None:
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Cache-Control", "no-store")
+            if close:
+                self.close_connection = True
+                self.send_header("Connection", "close")
             if extra_headers:
                 for k, v in extra_headers.items():
                     self.send_header(k, v)
@@ -254,11 +258,11 @@ def create_mcp_http_server(
                 return True
             auth = self.headers.get("Authorization", "")
             if not auth.startswith("Bearer "):
-                self._send_json(401, {"ok": False, "error": "требуется заголовок Authorization: Bearer <token>"})
+                self._send_json(401, {"ok": False, "error": "требуется заголовок Authorization: Bearer <token>"}, close=True)
                 return False
             provided = auth[7:].strip()
             if not provided or not hmac.compare_digest(provided, expected_token):
-                self._send_json(401, {"ok": False, "error": "неверный Bearer-токен"})
+                self._send_json(401, {"ok": False, "error": "неверный Bearer-токен"}, close=True)
                 return False
             return True
 
@@ -267,10 +271,14 @@ def create_mcp_http_server(
             try:
                 content_len = int(raw_len) if raw_len is not None else 0
             except ValueError:
-                self._send_json(400, _jsonrpc_error(None, -32700, "Invalid Content-Length"))
+                self._send_json(400, _jsonrpc_error(None, -32700, "Invalid Content-Length"), close=True)
                 return False, None
             if content_len <= 0 or content_len > MAX_MCP_BODY_BYTES:
-                self._send_json(413 if content_len > MAX_MCP_BODY_BYTES else 400, _jsonrpc_error(None, -32700, "Invalid body size"))
+                self._send_json(
+                    413 if content_len > MAX_MCP_BODY_BYTES else 400,
+                    _jsonrpc_error(None, -32700, "Invalid body size"),
+                    close=True,
+                )
                 return False, None
             raw = self.rfile.read(content_len)
             try:
