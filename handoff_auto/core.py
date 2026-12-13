@@ -285,7 +285,13 @@ def _is_relative_to(path: Path, parent: Path) -> bool:
 
 
 def resolve_session_slug(session: IdleSession, cfg: AutoHandoffConfig) -> str | None:
-    """Map a session's cwd (or workspace_paths) to a OneAM project slug."""
+    """Map a session's explicit project_slug or cwd/workspace_paths to a OneAM project slug."""
+    explicit_slug = session.extra.get("project_slug") if isinstance(session.extra, dict) else None
+    if isinstance(explicit_slug, str) and explicit_slug.strip():
+        cleaned = explicit_slug.strip().lower()
+        if re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", cleaned) and ".." not in cleaned:
+            return cleaned
+
     candidates: list[str] = []
     if session.cwd:
         candidates.append(session.cwd)

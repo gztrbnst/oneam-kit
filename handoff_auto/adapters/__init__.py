@@ -8,12 +8,14 @@ from typing import Callable, Mapping, Sequence
 from ..models import SessionAdapter
 from .antigravity import AntigravityAdapter
 from .codex import CodexAdapter
+from .push import PushInboxAdapter, submit_handoff_delta
 
 AdapterFactory = Callable[..., SessionAdapter]
 
 _ADAPTER_REGISTRY: dict[str, AdapterFactory] = {
     "antigravity": AntigravityAdapter,
     "codex": CodexAdapter,
+    "push": PushInboxAdapter,
 }
 
 
@@ -50,7 +52,9 @@ def build_adapters(
 __all__ = [
     "AntigravityAdapter",
     "CodexAdapter",
+    "PushInboxAdapter",
     "build_adapters",
     "list_registered_adapters",
     "register_adapter",
+    "submit_handoff_delta",
 ]

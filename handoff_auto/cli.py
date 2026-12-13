@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import sys
 
-from .adapters import list_registered_adapters
+from .adapters import list_registered_adapters, submit_handoff_delta
 from .core import run_auto_handoff
 from .models import DEFAULT_IDLE_MINUTES
 
@@ -163,3 +163,77 @@ def register_handoff_subparser(subparsers: argparse._SubParsersAction) -> None:
     )
     adapters_parser.add_argument("--json", action="store_true")
     adapters_parser.set_defaults(run=cmd_handoff_adapters)
+
+    push_parser = handoff_sub.add_parser(
+        "push",
+        help="принять дельту веб-чата (Gemini/ChatGPT) в inbox авто-хэндоффа",
+    )
+    push_parser.add_argument("--project", required=True, help="slug проекта (например, oneam)")
+    push_parser.add_argument(
+        "--source",
+        default="web-chat",
+        help="источник сессии (например, gemini-web, chatgpt-web)",
+    )
+    push_parser.add_argument("--summary", required=True, help="краткие итоги сессии")
+    push_parser.add_argument(
+        "--decisions",
+        action="append",
+        default=None,
+        help="принятое решение (можно повторять или передать многострочно)",
+    )
+    push_parser.add_argument(
+        "--next-step",
+        action="append",
+        default=None,
+        help="следующий шаг (можно повторять или передать многострочно)",
+    )
+    push_parser.add_argument("--title", default=None, help="короткий заголовок сессии")
+    push_parser.add_argument("--session-id", default=None, help="явный ID дельты")
+    push_parser.add_argument(
+        "--merge-now",
+        action="store_true",
+        help="сразу запустить слияние inbox в handoff проекта через oneam handoff auto --apply",
+    )
+    push_parser.add_argument("--json", action="store_true", help="вывести результат в JSON")
+    push_parser.set_defaults(run=cmd_handoff_push)
+
+
+def cmd_handoff_push(args: argparse.Namespace) -> int:
+    try:
+        result = submit_handoff_delta(
+            project=args.project,
+            source=args.source,
+            summary=args.summary,
+            decisions=args.decisions,
+            next_step=args.next_step,
+            title=args.title,
+            session_id=args.session_id,
+        )
+    except ValueError as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        else:
+            print(f"OneAM handoff push: {exc}", file=sys.stderr)
+        return 2
+
+    merge_report = None
+    if args.merge_now:
+        report = run_auto_handoff(
+            idle_minutes=0,
+            apply=True,
+            projects=[result["project"]],
+            adapter_names=["push"],
+        )
+        merge_report = report.to_dict()
+        result["merge"] = merge_report
+
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(f"OneAM handoff push: сохранено {result['id']} → {result['project']} ({result['source']})")
+        if merge_report is not None:
+            status = "OK" if merge_report.get("ok") else "ошибки"
+            print(f"  слияние: {status}, обновлено handoff: {merge_report.get('handed_off', 0)}")
+    if merge_report is not None and not merge_report.get("ok"):
+        return 1
+    return 0

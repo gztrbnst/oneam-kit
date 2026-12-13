@@ -51,6 +51,14 @@ try:
     from handoff_auto.cli import register_handoff_subparser
 except ModuleNotFoundError:
     register_handoff_subparser = None
+try:
+    from mcp_server.cli import register_mcp_subparser
+except ModuleNotFoundError:
+    register_mcp_subparser = None
+try:
+    from sync_mirror.cli import register_sync_subparser
+except ModuleNotFoundError:
+    register_sync_subparser = None
 
 
 def project_directories(config, home):
@@ -382,6 +390,10 @@ def main():
         register_kanban_subparser(commands)
     if register_handoff_subparser is not None:
         register_handoff_subparser(commands)
+    if register_mcp_subparser is not None:
+        register_mcp_subparser(commands)
+    if register_sync_subparser is not None:
+        register_sync_subparser(commands)
 
     argv = sys.argv[1:]
     extra = []
