@@ -35,7 +35,7 @@ MAX_MCP_BODY_BYTES = 262_144  # 256 KiB
 SERVER_NAME = "oneam-mcp"
 SERVER_VERSION = "1.0.0"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
-SUPPORTED_PROTOCOL_VERSIONS = frozenset({"2025-06-18", "2025-03-26", "2024-11-05"})
+SUPPORTED_PROTOCOL_VERSIONS = frozenset({"2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"})
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -375,7 +375,53 @@ def create_mcp_http_server(
             )
             return False
 
+        def _read_chunked_body(self) -> tuple[bool, bytes]:
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                size_line = self.rfile.readline(1024)
+                if not size_line:
+                    self._send_json(400, _jsonrpc_error(None, -32700, "Unexpected EOF in chunked body"), close=True)
+                    return False, b""
+                size_str = size_line.split(b";", 1)[0].strip()
+                try:
+                    chunk_size = int(size_str, 16)
+                except ValueError:
+                    self._send_json(400, _jsonrpc_error(None, -32700, "Invalid chunk size"), close=True)
+                    return False, b""
+                if chunk_size < 0:
+                    self._send_json(400, _jsonrpc_error(None, -32700, "Negative chunk size"), close=True)
+                    return False, b""
+                if chunk_size == 0:
+                    # Consume trailing headers up to empty CRLF line
+                    while True:
+                        trailer = self.rfile.readline(1024)
+                        if not trailer or trailer in (b"\r\n", b"\n"):
+                            break
+                    break
+                total += chunk_size
+                if total > MAX_MCP_BODY_BYTES:
+                    self._send_json(413, _jsonrpc_error(None, -32700, "Invalid body size"), close=True)
+                    return False, b""
+                data = self.rfile.read(chunk_size)
+                if len(data) != chunk_size:
+                    self._send_json(400, _jsonrpc_error(None, -32700, "Truncated chunk"), close=True)
+                    return False, b""
+                chunks.append(data)
+                crlf = self.rfile.readline(4)
+                if crlf not in (b"\r\n", b"\n"):
+                    self._send_json(400, _jsonrpc_error(None, -32700, "Missing chunk terminator"), close=True)
+                    return False, b""
+            body = b"".join(chunks)
+            if not body:
+                self._send_json(400, _jsonrpc_error(None, -32700, "Invalid body size"), close=True)
+                return False, b""
+            return True, body
+
         def _read_raw_body(self) -> tuple[bool, bytes]:
+            te = (self.headers.get("Transfer-Encoding") or "").lower()
+            if "chunked" in te:
+                return self._read_chunked_body()
             raw_len = self.headers.get("Content-Length")
             try:
                 content_len = int(raw_len) if raw_len is not None else 0
@@ -403,6 +449,18 @@ def create_mcp_http_server(
 
         def do_OPTIONS(self) -> None:  # noqa: N802
             self._send_empty(204)
+
+        def do_HEAD(self) -> None:  # noqa: N802
+            path = urlsplit(self.path).path.rstrip("/") or "/"
+            if path == "/health":
+                self._send_empty(200)
+                return
+            if path in ("/mcp", "/"):
+                if not self._check_auth():
+                    return
+                self._send_empty(200, extra_headers={"Allow": "POST, DELETE"})
+                return
+            self._send_empty(404)
 
         def _handle_oauth_authorize_get(self, query: str) -> None:
             params = {k: v[0] for k, v in parse_qs(query, keep_blank_values=True).items() if v}
