@@ -157,7 +157,15 @@ class PushInboxAdapterTests(unittest.TestCase):
 
             def _fake_gen(slug, old_handoff, dig, max_bytes, latest_activity):
                 generated_calls.append(dig)
-                return f"# Handoff: {slug}\n\n## Состояние сейчас\nОбновлено из push-дельты.\n"
+                return (
+                    f"# Handoff: {slug}\n\n"
+                    "## Дата/ветка\n- 2026-12-14\n\n"
+                    "## Состояние сейчас\n- Обновлено из push-дельты.\n\n"
+                    "## Принятые решения\n- Маскируем PII везде.\n\n"
+                    "## В работе\n- Готово.\n\n"
+                    "## Ограничения/нельзя\n- Нет.\n\n"
+                    "## Следующий шаг\n- Проверить handoff.\n"
+                )
 
             report = run_auto_handoff(
                 idle_minutes=30,
@@ -696,7 +704,17 @@ class SanitizedGdriveMirrorTests(unittest.TestCase):
             (root / "personal/wiki/ecosystem").mkdir(parents=True)
             (root / "personal/handoffs/oneam.md").write_text("# Handoff: oneam\nOK\n", encoding="utf-8")
             (root / "personal/wiki/ecosystem/fleet-roster.md").write_text(
-                f"# Ростер флота\n| rig | штаб | secret {_FAKE_GH_TOKEN} |\n",
+                "# Ростер флота\n"
+                "| agent_id | Роль |\n"
+                "| --- | --- |\n"
+                f"| `rig` | штаб secret {_FAKE_GH_TOKEN} |\n"
+                "| `roster-only-bot` | динамический участник |\n",
+                encoding="utf-8",
+            )
+            cfg_dir = Path(tmp) / ".config/oneam"
+            cfg_dir.mkdir(parents=True)
+            (cfg_dir / "config.json").write_text(
+                json.dumps({"known_agents": ["cfg-custom-bot"]}, ensure_ascii=False),
                 encoding="utf-8",
             )
             ctx = McpVaultContext.from_environment(
@@ -725,6 +743,15 @@ class SanitizedGdriveMirrorTests(unittest.TestCase):
             self.assertEqual(alias_sent["recipient"], "rig")
             self.assertEqual(alias_sent["alias_resolved_from"], "agy")
             self.assertNotIn("recipient_warning", alias_sent)
+
+            for known_id in ("cfg-custom-bot", "roster-only-bot"):
+                sent = call_mcp_tool(
+                    "oneam_bridge_send",
+                    {"to": known_id, "sender": "rig", "message": f"Привет {known_id}"},
+                    ctx,
+                )
+                self.assertEqual(sent["recipient"], known_id)
+                self.assertNotIn("recipient_warning", sent)
 
             unknown_sent = call_mcp_tool(
                 "oneam_bridge_send",

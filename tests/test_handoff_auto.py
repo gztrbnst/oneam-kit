@@ -18,9 +18,12 @@ if str(REPO) not in sys.path:
 from handoff_auto.adapters import AntigravityAdapter, CodexAdapter, register_adapter
 from handoff_auto.adapters.antigravity import parse_workspace_uris
 from handoff_auto.core import (
+    IncompleteHandoffError,
+    make_rig_generator,
     read_pending_archive,
     run_auto_handoff,
     run_prune_pending_archives,
+    validate_handoff_completeness,
 )
 from handoff_auto.models import ArchiveResult, IdleSession, SessionAdapter, redact_text, truncate_utf8
 
@@ -222,6 +225,7 @@ class HandoffAutoTests(unittest.TestCase):
                     f"# Handoff: {slug}\n\n"
                     "## Дата/ветка\n- 2026-12-12, main\n\n"
                     "## Состояние сейчас\n- Миграция v2 и тесты API 12/12\n\n"
+                    "## Принятые решения\n- Миграция вынесена в отдельный шаг\n\n"
                     "## В работе\n- Готово\n\n"
                     "## Ограничения/нельзя\n- Нет\n\n"
                     "## Следующий шаг\n- Релиз\n"
@@ -316,7 +320,15 @@ class HandoffAutoTests(unittest.TestCase):
             )
             adapter = CodexAdapter(home=home, db_path=codex_db)
 
-            oversized_gen = lambda *_: "# Handoff: demo\n\n" + ("Кириллица и детали проекта. " * 40)
+            oversized_gen = lambda *_: (
+                "# Handoff: demo\n\n"
+                "## Дата/ветка\n- 2026-12-12\n\n"
+                "## Состояние сейчас\n- " + ("Кириллица и детали проекта. " * 40) + "\n\n"
+                "## Принятые решения\n- OK\n\n"
+                "## В работе\n- OK\n\n"
+                "## Ограничения/нельзя\n- Нет\n\n"
+                "## Следующий шаг\n- Релиз\n"
+            )
 
             rep1 = run_auto_handoff(
                 idle_minutes=30,
@@ -450,7 +462,15 @@ class HandoffAutoTests(unittest.TestCase):
             self.assertEqual(len(dry.projects), 1)
 
             # Apply writes handoff and archives
-            gen = lambda slug, *_: f"# Handoff: {slug}\n\n## Дата/ветка\n- 2026-12-12\n"
+            gen = lambda slug, *_: (
+                f"# Handoff: {slug}\n\n"
+                "## Дата/ветка\n- 2026-12-12\n\n"
+                "## Состояние сейчас\n- Интеграция OpenCode готова\n\n"
+                "## Принятые решения\n- Адаптер зарегистрирован стандартно\n\n"
+                "## В работе\n- Нет\n\n"
+                "## Ограничения/нельзя\n- Нет\n\n"
+                "## Следующий шаг\n- Проверка в бою\n"
+            )
             applied = run_auto_handoff(
                 idle_minutes=30, apply=True, adapters=[dummy], generator=gen, home=home, now=now
             )
@@ -758,6 +778,8 @@ class HandoffAutoTests(unittest.TestCase):
                     "## Дата/ветка\n- 2026-12-14\n\n"
                     "## Состояние сейчас\n- Первый релиз, токен --token super_secret_999\n\n"
                     "## Принятые решения\n- Выбор SQLite для простоты\n\n"
+                    "## В работе\n- Подготовка второго этапа\n\n"
+                    "## Ограничения/нельзя\n- Не хранить токены\n\n"
                     "## Следующий шаг\n- Второй этап\n"
                 )
 
@@ -767,6 +789,8 @@ class HandoffAutoTests(unittest.TestCase):
                     "## Дата/ветка\n- 2026-12-15\n\n"
                     "## Состояние сейчас\n- Второй релиз готов\n\n"
                     "## Принятые решения\n- Добавлен append-only лог\n\n"
+                    "## В работе\n- Нет\n\n"
+                    "## Ограничения/нельзя\n- Не перезаписывать лог\n\n"
                     "## Следующий шаг\n- Мониторинг\n"
                 )
 
@@ -793,6 +817,131 @@ class HandoffAutoTests(unittest.TestCase):
             self.assertIn("Добавлен append-only лог", log_text)
             self.assertNotIn("super_secret_999", log_text)
             self.assertIn("[REDACTED]", log_text)
+
+    def test_incomplete_or_truncated_handoff_does_not_overwrite_existing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            _vault, scope, demo = _write_oneam_env(home)
+            now = 1_800_000_000.0
+            handoff_path = scope / "handoffs/demo.md"
+            original_handoff = (
+                "# Handoff: demo\n\n"
+                "## Дата/ветка\n- 2026-12-13, main\n\n"
+                "## Состояние сейчас\n- Валидная предыдущая версия\n\n"
+                "## Принятые решения\n- Сохранять консистентность\n\n"
+                "## В работе\n- Релиз\n\n"
+                "## Ограничения/нельзя\n- Не затирать валидный handoff\n\n"
+                "## Следующий шаг\n- Продолжить работу\n"
+            )
+            handoff_path.write_text(original_handoff, encoding="utf-8")
+
+            rollout = home / ".codex/sessions/r-trunc.jsonl"
+            rollout.parent.mkdir(parents=True, exist_ok=True)
+            rollout.write_text(
+                json.dumps({
+                    "type": "response_item",
+                    "payload": {"type": "message", "role": "user", "content": "Обнови handoff"},
+                }) + "\n",
+                encoding="utf-8",
+            )
+            codex_db = _create_codex_db(
+                home / ".codex",
+                [("t-trunc", str(rollout), str(demo), int(now - 4000), 0, "trunc test", 0, None)],
+            )
+            adapter = CodexAdapter(home=home, db_path=codex_db)
+
+            # Truncated LLM output missing ## Ограничения/нельзя and ## Следующий шаг
+            def truncated_gen(slug: str, old: str | None, digest: str, max_bytes: int, latest: float | None) -> str:
+                return (
+                    f"# Handoff: {slug}\n\n"
+                    "## Дата/ветка\n- 2026-12-14, main\n\n"
+                    "## Состояние сейчас\n- Всё работает\n\n"
+                    "## Принятые решения\n- Оставили прежнюю схему\n\n"
+                    "## В работе\n- Обрыв на полуслове инференс-в"
+                )
+
+            report = run_auto_handoff(
+                idle_minutes=30,
+                apply=True,
+                adapters=[adapter],
+                generator=truncated_gen,
+                home=home,
+                now=now,
+            )
+
+            self.assertEqual(report.handed_off, 0)
+            self.assertEqual(report.archived, 0)
+            self.assertEqual(len(report.errors), 1)
+            self.assertEqual(report.errors[0]["stage"], "handoff")
+            self.assertIn("DEGRADED", report.errors[0]["error"])
+            self.assertIn("## Следующий шаг", report.errors[0]["error"])
+            # Existing valid handoff must remain completely untouched
+            self.assertEqual(handoff_path.read_text(encoding="utf-8"), original_handoff)
+            # Archive must not have been written
+            self.assertEqual(list((scope / "archive/handoffs").iterdir()), [])
+            # Session must remain unarchived
+            conn = sqlite3.connect(str(codex_db))
+            try:
+                (archived,) = conn.execute("SELECT archived FROM threads WHERE id = 't-trunc'").fetchone()
+            finally:
+                conn.close()
+            self.assertEqual(archived, 0)
+
+            # Direct validation checks: unclosed backtick, unclosed fence, empty final section
+            unclosed_backtick = original_handoff + "\n- строка с `незакрытым кодом\n"
+            self.assertTrue(any("бэктик" in p for p in validate_handoff_completeness(unclosed_backtick)))
+            unclosed_fence = original_handoff + "\n```bash\necho broken\n"
+            self.assertTrue(any("блок кода" in p for p in validate_handoff_completeness(unclosed_fence)))
+            empty_tail = original_handoff.replace("- Продолжить работу\n", "")
+            self.assertTrue(any("обрыв" in p or "пустая" in p for p in validate_handoff_completeness(empty_tail)))
+
+            # make_rig_generator must fail and preserve handoff when finish_reason=='length' persists after retry
+            class _FakeResp:
+                def __init__(self, body: dict) -> None:
+                    self._raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+                    self.status = 200
+
+                def read(self) -> bytes:
+                    return self._raw
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return False
+
+            seen_max_tokens: list[int] = []
+
+            def always_length_opener(req, timeout):
+                payload = json.loads(req.data.decode("utf-8"))
+                seen_max_tokens.append(payload["max_tokens"])
+                return _FakeResp({
+                    "choices": [{
+                        "finish_reason": "length",
+                        "message": {"content": original_handoff},
+                    }]
+                })
+
+            rig_gen = make_rig_generator(
+                home=home,
+                rig_url="http://127.0.0.1:8080/v1",
+                rig_model="local",
+                opener=always_length_opener,
+            )
+            report_len = run_auto_handoff(
+                idle_minutes=30,
+                apply=True,
+                adapters=[adapter],
+                generator=rig_gen,
+                home=home,
+                now=now,
+            )
+            self.assertEqual(len(seen_max_tokens), 2)
+            self.assertGreater(seen_max_tokens[1], seen_max_tokens[0])
+            self.assertEqual(report_len.handed_off, 0)
+            self.assertEqual(len(report_len.errors), 1)
+            self.assertIn("length_truncated", report_len.errors[0]["error"])
+            self.assertEqual(handoff_path.read_text(encoding="utf-8"), original_handoff)
 
 
 if __name__ == "__main__":

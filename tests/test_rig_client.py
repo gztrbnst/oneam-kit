@@ -155,6 +155,38 @@ class RigClientUnitTests(unittest.TestCase):
         self.assertEqual(ctx.exception.category, "length_truncated")
         self.assertEqual(ctx.exception.finish_reason, "length")
 
+    def test_ask_rig_retries_nonempty_length_when_fail_on_length_enabled(self):
+        calls = []
+
+        def fake_opener(req, timeout):
+            body = json.loads(req.data.decode("utf-8"))
+            calls.append(body["max_tokens"])
+            if body["max_tokens"] < 16000:
+                return _FakeResponse({
+                    "choices": [{
+                        "finish_reason": "length",
+                        "message": {"content": "Частичный оборванный текст"},
+                    }],
+                })
+            return _FakeResponse({
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"content": "Полный завершённый ответ"},
+                }],
+            })
+
+        cfg = RigConfig(max_tokens=4096)
+        res = ask_rig(
+            "Задача",
+            cfg,
+            retry_on_length_max_tokens=32000,
+            fail_on_length=True,
+            opener=fake_opener,
+        )
+        self.assertEqual(calls, [4096, 32000])
+        self.assertEqual(res.content, "Полный завершённый ответ")
+        self.assertEqual(res.finish_reason, "stop")
+
     def test_http_error_exposes_safe_status_and_redacts_secret(self):
         def failing_opener(req, timeout):
             raw = json.dumps({"error": {"message": "upstream timeout; Bearer secret-xyz"}}).encode("utf-8")

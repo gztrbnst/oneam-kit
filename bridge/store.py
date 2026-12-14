@@ -31,6 +31,69 @@ DEFAULT_KNOWN_AGENTS: frozenset[str] = frozenset(
     {"hub-node", "worker-node", "rig", "hermes", "gemini", "chatgpt-web", "web-chat"}
 )
 
+_ROSTER_AGENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,40}$")
+_MD_TABLE_SEP_RE = re.compile(r"^\|\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?$")
+
+
+def _parse_roster_agent_ids(text: str) -> set[str]:
+    """Extract canonical agent IDs from first column of Markdown tables in fleet-roster.md."""
+    found: set[str] = set()
+    in_table_body = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("|"):
+            in_table_body = False
+            continue
+        if _MD_TABLE_SEP_RE.match(line):
+            in_table_body = True
+            continue
+        if not in_table_body:
+            continue
+        cells = [cell.strip() for cell in line.strip("|").split("|")]
+        if not cells:
+            continue
+        first_cell = cells[0].strip("`*_ ").strip()
+        if _ROSTER_AGENT_ID_RE.match(first_cell):
+            found.add(resolve_agent_id(first_cell))
+    return found
+
+
+def load_known_agents(
+    home: Path | None = None,
+    *,
+    roster_path: Path | None = None,
+) -> frozenset[str]:
+    """Return canonical known agent IDs from defaults, ~/.config/oneam/config.json, and fleet-roster.md."""
+    agents = set(DEFAULT_KNOWN_AGENTS)
+    base_home = (home or Path.home()).expanduser()
+    cfg_path = base_home / ".config/oneam/config.json"
+    if cfg_path.is_file():
+        try:
+            raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw_cfg = None
+        if isinstance(raw_cfg, dict):
+            candidates: list[Any] = []
+            top_known = raw_cfg.get("known_agents")
+            if isinstance(top_known, list):
+                candidates.extend(top_known)
+            bridge_cfg = raw_cfg.get("bridge")
+            if isinstance(bridge_cfg, dict) and isinstance(bridge_cfg.get("known_agents"), list):
+                candidates.extend(bridge_cfg["known_agents"])
+            for item in candidates:
+                if isinstance(item, str):
+                    cleaned = item.strip()
+                    if cleaned and _IDENT_RE.match(cleaned):
+                        agents.add(resolve_agent_id(cleaned))
+    if roster_path is not None and roster_path.is_file():
+        try:
+            roster_text = roster_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            roster_text = ""
+        if roster_text:
+            agents.update(_parse_roster_agent_ids(roster_text))
+    return frozenset(agents)
+
 
 def resolve_agent_id(agent_id: str, aliases: Mapping[str, str] | None = None) -> str:
     """Resolve known alias (e.g. 'agy' -> 'rig') to its canonical agent_id."""

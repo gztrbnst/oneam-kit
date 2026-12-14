@@ -60,6 +60,86 @@ _FENCE_WRAP_RE = re.compile(r"^\s*```(?:markdown|md)?\s*\n(.*?)\n```\s*$", re.DO
 HandoffGenerator = Callable[[str, str | None, str, int, float | None], str]
 
 
+class IncompleteHandoffError(ValueError):
+    """Raised when generated handoff is truncated or missing required sections."""
+
+    def __init__(self, reasons: Sequence[str]) -> None:
+        self.reasons = tuple(reasons)
+        detail = "; ".join(self.reasons)
+        super().__init__(f"DEGRADED (missing-source): неполный handoff — {detail}")
+
+
+def validate_handoff_completeness(
+    text: str,
+    *,
+    required_sections: Sequence[str] = DEFAULT_SECTIONS,
+) -> list[str]:
+    """Validate that a generated L1 handoff has all required sections and no obvious truncation."""
+    problems: list[str] = []
+    lines = text.splitlines()
+
+    in_fence: str | None = None
+    found_headings: dict[str, int] = {}
+    heading_indices: list[int] = []
+    unclosed_backtick_lines: list[int] = []
+
+    for idx, raw_line in enumerate(lines):
+        stripped = raw_line.strip()
+        if in_fence is not None:
+            if stripped.startswith(in_fence) and stripped.strip(in_fence[0]) == "":
+                in_fence = None
+            continue
+
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            fence_char = stripped[0]
+            fence_len = len(stripped) - len(stripped.lstrip(fence_char))
+            fence_marker = fence_char * fence_len
+            rest = stripped[fence_len:]
+            # Single-line fenced block (rare) vs opening fence
+            if fence_marker not in rest:
+                in_fence = fence_marker
+            continue
+
+        if stripped.startswith("## "):
+            heading_name = re.sub(r"^\d+[\.)]\s*", "", stripped[3:].strip()).rstrip(":").strip().casefold()
+            if heading_name and heading_name not in found_headings:
+                found_headings[heading_name] = idx
+            heading_indices.append(idx)
+
+        unescaped = raw_line.replace("\\`", "")
+        if unescaped.count("`") % 2 != 0:
+            unclosed_backtick_lines.append(idx + 1)
+
+    if in_fence is not None:
+        problems.append(f"незакрытый блок кода ({in_fence})")
+
+    if unclosed_backtick_lines:
+        sample = ", ".join(str(n) for n in unclosed_backtick_lines[:3])
+        problems.append(f"незакрытый бэктик в строке {sample}")
+
+    missing_sections: list[str] = []
+    for section in required_sections:
+        key = section.strip().casefold()
+        if key and key not in found_headings:
+            missing_sections.append(f"## {section}")
+    if missing_sections:
+        problems.append(f"отсутствуют обязательные секции: {', '.join(missing_sections)}")
+
+    non_empty_indices = [i for i, line in enumerate(lines) if line.strip()]
+    if non_empty_indices and lines[non_empty_indices[-1]].strip().startswith("## "):
+        problems.append("обрыв сразу после заголовка секции без содержания")
+    elif required_sections:
+        last_req = required_sections[-1].strip()
+        last_idx = found_headings.get(last_req.casefold())
+        if last_idx is not None:
+            next_heading_idx = next((i for i in heading_indices if i > last_idx), len(lines))
+            has_body = any(lines[i].strip() for i in range(last_idx + 1, next_heading_idx))
+            if not has_body:
+                problems.append(f"пустая финальная секция ## {last_req}")
+
+    return problems
+
+
 @dataclass(frozen=True)
 class HandoffTarget:
     slug: str
@@ -624,6 +704,7 @@ def make_rig_generator(
         kwargs: dict[str, Any] = {
             "system_prompt": system_prompt,
             "retry_on_length_max_tokens": max(rig_cfg.max_tokens * 2, 16384),
+            "fail_on_length": True,
         }
         if opener is not None:
             kwargs["opener"] = opener
@@ -643,6 +724,9 @@ def write_project_handoff(
     cleaned = redact_text(_strip_markdown_fence(content)).strip()
     if not cleaned:
         raise ValueError("сгенерирован пустой handoff")
+    problems = validate_handoff_completeness(cleaned, required_sections=target.sections)
+    if problems:
+        raise IncompleteHandoffError(problems)
     bounded = truncate_utf8(cleaned, max_bytes)
     if not bounded.strip():
         raise ValueError("handoff не помещается в лимит байт")

@@ -15,9 +15,9 @@ if str(REPO_ROOT / "adapters") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "adapters"))
 
 from bridge.store import (  # noqa: E402
-    DEFAULT_KNOWN_AGENTS,
     BridgeError,
     SessionBridge,
+    load_known_agents,
     resolve_agent_id,
 )
 from handoff import config_root, load_config as load_oneam_config  # noqa: E402
@@ -507,10 +507,15 @@ def tool_bridge_send(ctx: McpVaultContext, args: Mapping[str, Any]) -> dict[str,
     }
     if raw_recipient != recipient:
         response["alias_resolved_from"] = raw_recipient
-    if recipient not in DEFAULT_KNOWN_AGENTS:
+    roster_path = (ctx.personal_dir / "wiki/ecosystem/fleet-roster.md").resolve()
+    known_agents = load_known_agents(
+        ctx.home,
+        roster_path=roster_path if _is_within(roster_path, ctx.personal_dir.resolve()) else None,
+    )
+    if recipient not in known_agents:
         response["recipient_warning"] = (
             f"получатель '{recipient}' отсутствует в каноническом ростере "
-            f"({', '.join(sorted(DEFAULT_KNOWN_AGENTS))}); проверь fleet_roster в oneam_get_context"
+            f"({', '.join(sorted(known_agents))}); проверь fleet_roster в oneam_get_context"
         )
     return response
 

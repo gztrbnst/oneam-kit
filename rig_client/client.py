@@ -520,8 +520,8 @@ def ask_rig(
     response = _single_ask(prompt, config, system_prompt=system_prompt, opener=opener)
 
     if (
-        not response.content.strip()
-        and response.finish_reason == "length"
+        response.finish_reason == "length"
+        and (not response.content.strip() or fail_on_length)
         and retry_on_length_max_tokens is not None
         and retry_on_length_max_tokens > config.max_tokens
     ):
