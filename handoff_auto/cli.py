@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 
 from .adapters import list_registered_adapters, submit_handoff_delta
-from .core import run_auto_handoff
+from .core import run_auto_handoff, run_prune_pending_archives
 from .models import DEFAULT_IDLE_MINUTES
 
 
@@ -36,6 +36,7 @@ def cmd_handoff_auto(args: argparse.Namespace) -> int:
             projects=args.project,
             adapter_names=adapter_names,
             state_file=args.state_file,
+            pending_archive_file=args.pending_file,
             rig_url=args.rig_url,
             rig_model=args.rig_model,
             timeout_sec=args.timeout,
@@ -59,6 +60,7 @@ def cmd_handoff_auto(args: argparse.Namespace) -> int:
             f"проектов к обновлению: {len(report.projects)} · "
             f"обновлено handoff: {report.handed_off} · "
             f"архивировано чатов: {report.archived}"
+            + (f" · отложено в pending-archive: {report.deferred}" if report.deferred else "")
         )
         if report.skipped_counts:
             skipped_str = ", ".join(f"{k}={v}" for k, v in sorted(report.skipped_counts.items()))
@@ -76,8 +78,45 @@ def cmd_handoff_auto(args: argparse.Namespace) -> int:
             )
             if proj.archived_sessions:
                 print(f"    архивировано: {', '.join(proj.archived_sessions)}")
+            for deferred in proj.deferred_sessions:
+                print(f"    отложено (pending-archive): {deferred['session']} ({deferred['reason']})")
             for unarch in proj.unarchived_sessions:
                 print(f"    не архивировано: {unarch['session']} ({unarch['reason']})")
+        if report.errors:
+            print(f"Ошибок: {len(report.errors)}", file=sys.stderr)
+            for err in report.errors:
+                print(f"  ! [{err.get('stage')}] {err.get('error')}", file=sys.stderr)
+    return 1 if report.errors else 0
+
+
+def cmd_handoff_prune(args: argparse.Namespace) -> int:
+    adapter_names: list[str] | None = None
+    if args.adapters:
+        adapter_names = [item.strip() for item in args.adapters.split(",") if item.strip()]
+
+    try:
+        report = run_prune_pending_archives(
+            dry_run=bool(args.dry_run),
+            adapter_names=adapter_names,
+            pending_archive_file=args.pending_file,
+        )
+    except ValueError as exc:
+        print(f"OneAM handoff prune: {exc}", file=sys.stderr)
+        return 2
+
+    payload = report.to_dict()
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"OneAM handoff prune [{report.mode}] · адаптеры: {', '.join(report.adapters_checked) or 'нет'}"
+        )
+        print(
+            f"Проверено: {report.checked} · архивировано: {report.archived} · "
+            f"возобновлено пользователем: {report.skipped_reopened} · "
+            f"уже архивировано: {report.skipped_already_archived} · "
+            f"осталось в очереди: {report.remaining}"
+        )
         if report.errors:
             print(f"Ошибок: {len(report.errors)}", file=sys.stderr)
             for err in report.errors:
@@ -151,6 +190,12 @@ def register_handoff_subparser(subparsers: argparse._SubParsersAction) -> None:
         default=None,
         help="путь к state.json для идемпотентного учёта обработанных сессий",
     )
+    auto_parser.add_argument(
+        "--pending-file",
+        type=Path,
+        default=None,
+        help="путь к pending-archive.json для отложенной архивации сессий",
+    )
     auto_parser.add_argument("--rig-url", default=None, help="переопределить URL локальной модели рига")
     auto_parser.add_argument("--rig-model", default=None, help="переопределить модель рига")
     auto_parser.add_argument("--timeout", type=float, default=None, help="таймаут LLM-запроса в секундах")
@@ -163,6 +208,29 @@ def register_handoff_subparser(subparsers: argparse._SubParsersAction) -> None:
     )
     adapters_parser.add_argument("--json", action="store_true")
     adapters_parser.set_defaults(run=cmd_handoff_adapters)
+
+    prune_parser = handoff_sub.add_parser(
+        "prune",
+        help="заархивировать отложенные сессии из pending-archive.json (без вызова LLM)",
+    )
+    prune_parser.add_argument(
+        "--adapters",
+        default=None,
+        help=f"список адаптеров через запятую (по умолчанию все: {', '.join(list_registered_adapters())})",
+    )
+    prune_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="только показать план без архивации и изменения pending-archive.json",
+    )
+    prune_parser.add_argument(
+        "--pending-file",
+        type=Path,
+        default=None,
+        help="путь к pending-archive.json",
+    )
+    prune_parser.add_argument("--json", action="store_true", help="вывести отчёт в JSON")
+    prune_parser.set_defaults(run=cmd_handoff_prune)
 
     push_parser = handoff_sub.add_parser(
         "push",

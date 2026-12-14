@@ -40,17 +40,37 @@ try:
 except ModuleNotFoundError:
     register_bridge_subparser = None
 try:
-    from contract import register_adapter_subparser
+    from contract import (
+        HARNESS_CONTRACTS,
+        go_harness_choices,
+        register_adapter_subparser,
+        validate_harness_contracts,
+    )
 except ModuleNotFoundError:
+    HARNESS_CONTRACTS = {}
+    go_harness_choices = None
     register_adapter_subparser = None
+    validate_harness_contracts = None
 try:
     from kanban.cli import register_kanban_subparser
 except ModuleNotFoundError:
     register_kanban_subparser = None
 try:
+    from handoff_auto.adapters import list_registered_adapters
     from handoff_auto.cli import register_handoff_subparser
+    from handoff_auto.core import (
+        PENDING_ARCHIVE_MAX_AGE_HOURS,
+        default_pending_archive_file,
+        stale_pending_archive_entries,
+    )
 except ModuleNotFoundError:
+    list_registered_adapters = None
     register_handoff_subparser = None
+    PENDING_ARCHIVE_MAX_AGE_HOURS = 48.0
+    default_pending_archive_file = None
+    stale_pending_archive_entries = None
+
+GO_HARNESSES = ("codex", "hermes", "agy", "claude", "opencode")
 try:
     from mcp_server.cli import register_mcp_subparser
 except ModuleNotFoundError:
@@ -164,6 +184,40 @@ def harness_checks(home, hermes_profile=None):
         yield ("OK", str(soul)) if soul.is_file() else ("WARN", f"{soul} отсутствует")
 
 
+def contract_and_pending_checks(home):
+    if validate_harness_contracts is not None:
+        registered = list_registered_adapters() if list_registered_adapters is not None else ()
+        issues = validate_harness_contracts(
+            REPO,
+            go_harnesses=GO_HARNESSES,
+            registered_handoff_adapters=registered,
+        )
+        if issues:
+            yield from issues
+        else:
+            yield (
+                "OK",
+                f"контракт харнессов синхронизирован ({len(HARNESS_CONTRACTS)} харнессов, "
+                f"{len(registered)} адаптеров handoff)",
+            )
+
+    if default_pending_archive_file is not None and stale_pending_archive_entries is not None:
+        pending_path = default_pending_archive_file(home, os.environ)
+        if pending_path.is_file():
+            stale, total = stale_pending_archive_entries(
+                pending_path,
+                max_age_hours=PENDING_ARCHIVE_MAX_AGE_HOURS,
+            )
+            if stale > 0:
+                yield (
+                    "WARN",
+                    f"pending-archive: {stale} просроченных (>{int(PENDING_ARCHIVE_MAX_AGE_HOURS)}ч) "
+                    f"из {total} записей ({pending_path}) — запустите `oneam handoff prune`",
+                )
+            elif total > 0:
+                yield "OK", f"pending-archive: {total} в очереди, просроченных нет ({pending_path})"
+
+
 def doctor_checks(home):
     config_path = home / ".config/oneam/config.json"
     try:
@@ -184,6 +238,7 @@ def doctor_checks(home):
         yield "OK", str(config_path)
 
     yield from harness_checks(home, configured_hermes_profile(config))
+    yield from contract_and_pending_checks(home)
     try:
         root = config_root(config, home).resolve()
         projects = project_directories(config, home)
@@ -370,7 +425,7 @@ def main():
     doctor_parser.add_argument("--strict", action="store_true", help="возвращать код 1 и при WARN")
     doctor_parser.set_defaults(run=doctor)
     go_parser = commands.add_parser("go", help="запустить агента в каталоге проекта")
-    go_parser.add_argument("harness", choices=("codex", "hermes", "agy", "claude", "opencode"))
+    go_parser.add_argument("harness", choices=GO_HARNESSES)
     go_parser.add_argument("project", nargs="?")
     go_parser.add_argument("--model")
     go_parser.add_argument("--profile", help="профиль Hermes")

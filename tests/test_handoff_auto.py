@@ -17,7 +17,11 @@ if str(REPO) not in sys.path:
 
 from handoff_auto.adapters import AntigravityAdapter, CodexAdapter, register_adapter
 from handoff_auto.adapters.antigravity import parse_workspace_uris
-from handoff_auto.core import run_auto_handoff
+from handoff_auto.core import (
+    read_pending_archive,
+    run_auto_handoff,
+    run_prune_pending_archives,
+)
 from handoff_auto.models import ArchiveResult, IdleSession, SessionAdapter, redact_text, truncate_utf8
 
 
@@ -522,6 +526,273 @@ class HandoffAutoTests(unittest.TestCase):
             auto_data = json.loads(res_auto.stdout)
             self.assertTrue(auto_data["ok"])
             self.assertEqual(auto_data["mode"], "dry-run")
+
+    def test_antigravity_non_rpc_skips_fts_archived_and_defers_to_pending_archive(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            _vault, scope, demo = _write_oneam_env(home)
+            now = 1_800_000_000.0
+            old_ts = int(now - 3600)
+
+            agy_brain = home / ".gemini/antigravity/brain"
+            for cid, text in (
+                ("conv-idle-1", "Сделали кеш запросов"),
+                ("conv-archived-1", "Старый архивный чат"),
+                ("conv-running-1", "Активно работающий чат"),
+            ):
+                log_path = agy_brain / cid / ".system_generated/logs/transcript.jsonl"
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                log_path.write_text(
+                    json.dumps({"type": "USER_INPUT", "content": text, "created_at": old_ts}) + "\n"
+                    + json.dumps({"type": "PLANNER_RESPONSE", "content": f"Готово: {text}", "created_at": old_ts + 5}) + "\n",
+                    encoding="utf-8",
+                )
+
+            db_path = home / ".gemini/antigravity/conversation_summaries.db"
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.execute(
+                    """
+                    CREATE TABLE conversation_summaries (
+                        conversation_id TEXT PRIMARY KEY,
+                        workspace_uris TEXT,
+                        parent_conversation_id TEXT,
+                        not_fully_idle INTEGER,
+                        last_modified_time INTEGER,
+                        title TEXT,
+                        status TEXT,
+                        killed INTEGER DEFAULT 0
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE conversations_fts (
+                        conversation_id TEXT,
+                        chunk_index INTEGER,
+                        archived INTEGER
+                    )
+                    """
+                )
+                conn.executemany(
+                    "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    [
+                        ("conv-idle-1", json.dumps([demo.as_uri()]), None, 0, old_ts + 5, "Idle task", "CASCADE_RUN_STATUS_IDLE", 0),
+                        ("conv-archived-1", json.dumps([demo.as_uri()]), None, 0, old_ts + 5, "Old archived", "CASCADE_RUN_STATUS_IDLE", 0),
+                        ("conv-running-1", json.dumps([demo.as_uri()]), None, 0, old_ts + 5, "Running task", "CASCADE_RUN_STATUS_RUNNING", 0),
+                    ],
+                )
+                conn.executemany(
+                    "INSERT INTO conversations_fts VALUES (?, ?, ?)",
+                    [
+                        ("conv-idle-1", -1, 0),
+                        ("conv-archived-1", 0, 0),
+                        ("conv-archived-1", -1, 1),
+                        ("conv-running-1", -1, 0),
+                    ],
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            agy_adapter = AntigravityAdapter(home=home, brain_dir=agy_brain, summaries_db=db_path, env={})
+
+            def fake_gen(slug: str, old: str | None, digest: str, max_bytes: int, latest: float | None) -> str:
+                return (
+                    f"# Handoff: {slug}\n\n"
+                    "## Дата/ветка\n- 2026-12-14, main\n\n"
+                    "## Состояние сейчас\n- Кеш запросов добавлен\n\n"
+                    "## Принятые решения\n- Использован LRU-кеш из-за предсказуемого лимита памяти\n\n"
+                    "## В работе\n- Готово\n\n"
+                    "## Ограничения/нельзя\n- Нет\n\n"
+                    f"## Следующий шаг\n- Проверить лог `log/{slug}.md`\n"
+                )
+
+            pending_file = home / ".local/state/oneam/pending-archive.json"
+            report = run_auto_handoff(
+                idle_minutes=30,
+                apply=True,
+                adapters=[agy_adapter],
+                generator=fake_gen,
+                home=home,
+                pending_archive_file=pending_file,
+                now=now,
+            )
+
+            self.assertEqual(report.errors, [])
+            self.assertEqual(report.sessions_found, 1)
+            self.assertEqual(report.handed_off, 1)
+            self.assertEqual(report.archived, 0)
+            self.assertEqual(report.deferred, 1)
+
+            entries = read_pending_archive(pending_file)
+            self.assertIn("antigravity:conv-idle-1", entries)
+            self.assertEqual(entries["antigravity:conv-idle-1"]["project"], "demo")
+            self.assertEqual(entries["antigravity:conv-idle-1"]["handed_off_at"], float(old_ts + 5))
+
+            # Level-2 append-only log must be created
+            log_file = scope / "log/demo.md"
+            self.assertTrue(log_file.is_file())
+            log_text = log_file.read_text(encoding="utf-8")
+            self.assertIn("# Лог сессий: demo", log_text)
+            self.assertIn("antigravity:conv-idle-1", log_text)
+            self.assertIn("LRU-кеш", log_text)
+
+    def test_handoff_prune_archives_idle_and_skips_reopened(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            _write_oneam_env(home)
+            pending_file = home / ".local/state/oneam/pending-archive.json"
+            handed_off_at = 1_800_000_000.0
+            pending_file.parent.mkdir(parents=True, exist_ok=True)
+            pending_file.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "entries": {
+                            "antigravity:conv-idle": {
+                                "adapter": "antigravity",
+                                "session_id": "conv-idle",
+                                "project": "demo",
+                                "handed_off_at": handed_off_at,
+                                "queued_at": handed_off_at + 10,
+                                "title": "Idle chat",
+                            },
+                            "antigravity:conv-reopened": {
+                                "adapter": "antigravity",
+                                "session_id": "conv-reopened",
+                                "project": "demo",
+                                "handed_off_at": handed_off_at,
+                                "queued_at": handed_off_at + 10,
+                                "title": "Reopened chat",
+                            },
+                        },
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+
+            archived_calls: list[str] = []
+
+            def fake_rpc(method: str, body: dict) -> dict:
+                if method == "ListConversations":
+                    return {
+                        "conversations": [
+                            {
+                                "id": "conv-idle",
+                                "state": {"runState": "RUN_STATE_IDLE", "updateTime": handed_off_at},
+                                "annotations": {"archived": False, "pinned": False},
+                            },
+                            {
+                                "id": "conv-reopened",
+                                "state": {"runState": "RUN_STATE_IDLE", "updateTime": handed_off_at + 120},
+                                "annotations": {"archived": False, "pinned": False},
+                            },
+                        ]
+                    }
+                if method == "UpdateConversation":
+                    archived_calls.append(body["conversationId"])
+                    return {"id": body["conversationId"], "annotations": body["annotations"]}
+                raise AssertionError(f"unexpected RPC {method}")
+
+            agy_adapter = AntigravityAdapter(
+                home=home,
+                brain_dir=home / ".gemini/antigravity/brain",
+                summaries_db=home / ".gemini/antigravity/conversation_summaries.db",
+                rpc_caller=fake_rpc,
+            )
+
+            dry_report = run_prune_pending_archives(
+                dry_run=True,
+                adapters=[agy_adapter],
+                home=home,
+                pending_archive_file=pending_file,
+            )
+            self.assertEqual(dry_report.archived, 1)
+            self.assertEqual(dry_report.skipped_reopened, 1)
+            self.assertEqual(archived_calls, [])
+            self.assertEqual(len(read_pending_archive(pending_file)), 2)
+
+            report = run_prune_pending_archives(
+                dry_run=False,
+                adapters=[agy_adapter],
+                home=home,
+                pending_archive_file=pending_file,
+            )
+            self.assertEqual(report.errors, [])
+            self.assertEqual(report.archived, 1)
+            self.assertEqual(report.skipped_reopened, 1)
+            self.assertEqual(report.remaining, 0)
+            self.assertEqual(archived_calls, ["conv-idle"])
+            self.assertEqual(read_pending_archive(pending_file), {})
+
+    def test_level2_log_is_append_only_and_redacts_secrets(self) -> None:
+        class _DummyAdapter(SessionAdapter):
+            name = "dummy"
+
+            def __init__(self, sessions: list[IdleSession]) -> None:
+                self._sessions = sessions
+
+            def is_available(self) -> bool:
+                return True
+
+            def list_idle_sessions(self, idle_minutes: int = 30, *, now: float | None = None) -> list[IdleSession]:
+                return list(self._sessions)
+
+            def extract_digest(self, session: IdleSession, *, max_chars: int = 10000) -> str:
+                return f"user: work on {session.session_id}"
+
+            def archive_session(self, session: IdleSession) -> ArchiveResult:
+                return ArchiveResult(archived=True)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            _vault, scope, demo = _write_oneam_env(home)
+            now = 1_800_000_000.0
+
+            def fake_gen_1(slug: str, old: str | None, digest: str, max_bytes: int, latest: float | None) -> str:
+                return (
+                    f"# Handoff: {slug}\n\n"
+                    "## Дата/ветка\n- 2026-12-14\n\n"
+                    "## Состояние сейчас\n- Первый релиз, токен --token super_secret_999\n\n"
+                    "## Принятые решения\n- Выбор SQLite для простоты\n\n"
+                    "## Следующий шаг\n- Второй этап\n"
+                )
+
+            def fake_gen_2(slug: str, old: str | None, digest: str, max_bytes: int, latest: float | None) -> str:
+                return (
+                    f"# Handoff: {slug}\n\n"
+                    "## Дата/ветка\n- 2026-12-15\n\n"
+                    "## Состояние сейчас\n- Второй релиз готов\n\n"
+                    "## Принятые решения\n- Добавлен append-only лог\n\n"
+                    "## Следующий шаг\n- Мониторинг\n"
+                )
+
+            run_auto_handoff(
+                apply=True,
+                adapters=[_DummyAdapter([IdleSession("dummy", "s1", str(demo), now - 3600, "First")])],
+                generator=fake_gen_1,
+                home=home,
+                now=now,
+            )
+            run_auto_handoff(
+                apply=True,
+                adapters=[_DummyAdapter([IdleSession("dummy", "s2", str(demo), now - 1800, "Second")])],
+                generator=fake_gen_2,
+                home=home,
+                now=now + 600,
+            )
+
+            log_text = (scope / "log/demo.md").read_text(encoding="utf-8")
+            self.assertEqual(log_text.count("# Лог сессий: demo"), 1)
+            self.assertIn("dummy:s1", log_text)
+            self.assertIn("dummy:s2", log_text)
+            self.assertIn("Выбор SQLite", log_text)
+            self.assertIn("Добавлен append-only лог", log_text)
+            self.assertNotIn("super_secret_999", log_text)
+            self.assertIn("[REDACTED]", log_text)
 
 
 if __name__ == "__main__":

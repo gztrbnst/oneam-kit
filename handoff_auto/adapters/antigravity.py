@@ -21,6 +21,7 @@ from ..models import (
     DEFAULT_IDLE_MINUTES,
     IdleSession,
     SessionAdapter,
+    SessionStatus,
     build_bounded_digest,
 )
 
@@ -147,6 +148,7 @@ class AntigravityAdapter(SessionAdapter):
             )
         ).expanduser()
         self._rpc_caller = rpc_caller
+        self._rpc_all_cache: dict[str, dict[str, Any]] | None = None
 
     def has_rpc(self) -> bool:
         if self._rpc_caller is not None:
@@ -169,10 +171,10 @@ class AntigravityAdapter(SessionAdapter):
         }
         return _post_json(f"http://{addr}/product.v1.ConversationService/{method}", body, headers=headers)
 
-    def _list_rpc_conversations(self) -> list[dict[str, Any]]:
+    def _list_rpc_conversations(self, *, include_archived: bool = False) -> list[dict[str, Any]]:
         conversations: list[dict[str, Any]] = []
         seen_tokens: set[str] = set()
-        body: dict[str, Any] = {"pageSize": 100, "includeArchived": False}
+        body: dict[str, Any] = {"pageSize": 100, "includeArchived": bool(include_archived)}
         while True:
             page = self._call_rpc("ListConversations", body)
             rows = page.get("conversations", [])
@@ -187,24 +189,49 @@ class AntigravityAdapter(SessionAdapter):
             seen_tokens.add(token)
             body["pageToken"] = token
 
-    def _load_summaries(self) -> dict[str, list[dict[str, Any]]]:
+    def _load_summaries_and_archived(self) -> tuple[dict[str, list[dict[str, Any]]], set[str]]:
         if not self._summaries_db.is_file():
-            return {}
+            return {}, set()
         db_uri = f"{self._summaries_db.resolve().as_uri()}?mode=ro"
         summaries: dict[str, list[dict[str, Any]]] = {}
+        archived_ids: set[str] = set()
         try:
             with closing(sqlite3.connect(db_uri, uri=True, timeout=1.0)) as conn:
                 conn.row_factory = sqlite3.Row
                 columns = {row["name"] for row in conn.execute("PRAGMA table_info(conversation_summaries)")}
-                if "conversation_id" not in columns:
-                    return {}
-                fields = ["conversation_id"]
-                for col in ("workspace_uris", "parent_conversation_id", "not_fully_idle", "last_modified_time", "title"):
-                    fields.append(col if col in columns else f"NULL AS {col}")
-                for row in conn.execute(f"SELECT {', '.join(fields)} FROM conversation_summaries"):
-                    summaries.setdefault(str(row["conversation_id"]), []).append(dict(row))
+                if "conversation_id" in columns:
+                    fields = ["conversation_id"]
+                    for col in (
+                        "workspace_uris",
+                        "parent_conversation_id",
+                        "not_fully_idle",
+                        "last_modified_time",
+                        "title",
+                        "status",
+                        "killed",
+                        "archived",
+                    ):
+                        fields.append(col if col in columns else f"NULL AS {col}")
+                    for row in conn.execute(f"SELECT {', '.join(fields)} FROM conversation_summaries"):
+                        conv_id = str(row["conversation_id"])
+                        row_dict = dict(row)
+                        summaries.setdefault(conv_id, []).append(row_dict)
+                        if row_dict.get("archived"):
+                            archived_ids.add(conv_id)
+
+                fts_columns = {row["name"] for row in conn.execute("PRAGMA table_info(conversations_fts)")}
+                if {"conversation_id", "archived"}.issubset(fts_columns):
+                    for row in conn.execute(
+                        "SELECT DISTINCT conversation_id FROM conversations_fts WHERE archived = 1"
+                    ):
+                        if row["conversation_id"]:
+                            archived_ids.add(str(row["conversation_id"]))
         except (OSError, sqlite3.Error):
-            return {}
+            return {}, set()
+        return summaries, archived_ids
+
+    def _load_summaries(self) -> dict[str, list[dict[str, Any]]]:
+        summaries, _ = self._load_summaries_and_archived()
         return summaries
 
     def _transcript_last_activity(self, path: Path) -> float | None:
@@ -239,7 +266,7 @@ class AntigravityAdapter(SessionAdapter):
         current_id = self._env.get("ANTIGRAVITY_CONVERSATION_ID")
         now_ts = time.time() if now is None else float(now)
         min_idle_sec = max(0, int(idle_minutes)) * 60
-        summaries = self._load_summaries()
+        summaries, archived_ids = self._load_summaries_and_archived()
 
         rpc_mode = self.has_rpc()
         candidates: list[dict[str, Any]] = []
@@ -277,9 +304,15 @@ class AntigravityAdapter(SessionAdapter):
                 if metadata.get("parentConversationId"):
                     continue
             else:
+                if conv_id in archived_ids:
+                    continue
                 if any(row.get("parent_conversation_id") for row in rows):
                     continue
                 if any(row.get("not_fully_idle") for row in rows):
+                    continue
+                if any(row.get("killed") for row in rows):
+                    continue
+                if any(row.get("status") and row.get("status") != "CASCADE_RUN_STATUS_IDLE" for row in rows):
                     continue
 
             transcript = self._brain_dir / conv_id / ".system_generated/logs/transcript.jsonl"
@@ -384,7 +417,7 @@ class AntigravityAdapter(SessionAdapter):
 
     def archive_session(self, session: IdleSession) -> ArchiveResult:
         if not self.has_rpc():
-            return ArchiveResult(archived=False, reason="rpc_unavailable")
+            return ArchiveResult(archived=False, reason="rpc_unavailable", deferred=True)
         self._call_rpc(
             "UpdateConversation",
             {
@@ -393,3 +426,71 @@ class AntigravityAdapter(SessionAdapter):
             },
         )
         return ArchiveResult(archived=True)
+
+    def get_session_status(self, session_id: str) -> SessionStatus:
+        if not isinstance(session_id, str) or not _CHAT_ID_RE.fullmatch(session_id):
+            return SessionStatus(found=False, reason="invalid_session_id")
+
+        rpc_chat: dict[str, Any] | None = None
+        rpc_used = False
+        if self.has_rpc():
+            if self._rpc_all_cache is None:
+                try:
+                    rows_rpc = self._list_rpc_conversations(include_archived=True)
+                    self._rpc_all_cache = {
+                        str(item["id"]): item for item in rows_rpc if isinstance(item.get("id"), str)
+                    }
+                except Exception:
+                    self._rpc_all_cache = None
+            if self._rpc_all_cache is not None:
+                rpc_used = True
+                rpc_chat = self._rpc_all_cache.get(session_id)
+
+        summaries, archived_ids = self._load_summaries_and_archived()
+        rows = summaries.get(session_id, [])
+        transcript = self._brain_dir / session_id / ".system_generated/logs/transcript.jsonl"
+        has_transcript = transcript.is_file()
+
+        if rpc_chat is None and not rows and not has_transcript:
+            return SessionStatus(found=False, reason="not_found")
+        if rpc_used and rpc_chat is None:
+            return SessionStatus(found=False, reason="not_found_in_rpc")
+
+        timestamps: list[float] = []
+        if has_transcript:
+            ts_tr = self._transcript_last_activity(transcript)
+            if ts_tr is not None:
+                timestamps.append(ts_tr)
+        for row in rows:
+            ts_row = parse_timestamp(row.get("last_modified_time"))
+            if ts_row is not None:
+                timestamps.append(ts_row)
+
+        is_archived = session_id in archived_ids
+        is_pinned = False
+        is_running = any(row.get("not_fully_idle") for row in rows) or any(
+            row.get("status") and row.get("status") != "CASCADE_RUN_STATUS_IDLE" for row in rows
+        )
+
+        if rpc_chat is not None:
+            state = rpc_chat.get("state") or {}
+            annotations = rpc_chat.get("annotations") or {}
+            ts_rpc = parse_timestamp(state.get("updateTime"))
+            if ts_rpc is not None:
+                timestamps.append(ts_rpc)
+            if annotations.get("archived") is True:
+                is_archived = True
+            if annotations.get("pinned") is True:
+                is_pinned = True
+            run_state = state.get("runState")
+            if run_state and run_state != "RUN_STATE_IDLE":
+                is_running = True
+
+        updated_at = max(timestamps) if timestamps else None
+        return SessionStatus(
+            found=True,
+            updated_at=updated_at,
+            archived=is_archived,
+            pinned=is_pinned,
+            running=is_running,
+        )

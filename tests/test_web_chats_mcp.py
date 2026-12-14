@@ -23,8 +23,26 @@ from sync_mirror.gdrive import build_sanitized_mirror, sync_to_gdrive
 class _FakeKanbanProvider:
     def __init__(self) -> None:
         self.created: list[dict] = []
+        self.listed: list[dict] = []
 
-    def list_tasks(self, project=None, include_done=False):
+    def list_tasks(
+        self,
+        project_ref=None,
+        *,
+        label=None,
+        done=None,
+        search=None,
+        limit=50,
+    ):
+        self.listed.append(
+            {
+                "project_ref": project_ref,
+                "label": label,
+                "done": done,
+                "search": search,
+                "limit": limit,
+            }
+        )
         return [
             KanbanTask(
                 id=42,
@@ -35,14 +53,26 @@ class _FakeKanbanProvider:
             )
         ]
 
-    def create_task(self, *, title, project=None, description="", priority=0, labels=None):
+    def create_task(
+        self,
+        project_ref,
+        title,
+        *,
+        description="",
+        priority=0,
+        labels=None,
+        due_date=None,
+        bucket=None,
+    ):
         self.created.append(
             {
                 "title": title,
-                "project": project,
+                "project": project_ref,
                 "description": description,
                 "priority": priority,
                 "labels": list(labels or []),
+                "due_date": due_date,
+                "bucket": bucket,
             }
         )
         return KanbanTask(
@@ -165,6 +195,10 @@ class McpToolsAndHttpTests(unittest.TestCase):
             # 1. get_context masks handoff, index, and kanban tasks
             context = call_mcp_tool("oneam_get_context", {"project": "demo"}, ctx)
             self.assertTrue(context["handoff_found"])
+            self.assertNotIn("kanban_warning", context)
+            self.assertEqual(fake_kanban.listed[0]["project_ref"], "demo")
+            self.assertIs(fake_kanban.listed[0]["done"], False)
+            self.assertEqual(fake_kanban.listed[0]["limit"], 20)
             self.assertNotIn(_FAKE_GH_TOKEN, context["handoff"])
             self.assertNotIn("alice@example.com", context["index"])
             self.assertNotIn("user@example.com", context["open_tasks"][0]["title"])
@@ -199,6 +233,7 @@ class McpToolsAndHttpTests(unittest.TestCase):
                 ctx,
             )
             self.assertTrue(created["ok"])
+            self.assertEqual(fake_kanban.created[0]["project"], "OneAM")
             self.assertNotIn("+7 912 345-67-89", fake_kanban.created[0]["title"])
             self.assertNotIn("bob@example.com", fake_kanban.created[0]["description"])
 
@@ -304,6 +339,9 @@ class McpToolsAndHttpTests(unittest.TestCase):
                 self.assertIn("oneam_get_context", tool_names)
                 self.assertIn("oneam_submit_handoff_delta", tool_names)
                 self.assertIn("oneam_bridge_send", tool_names)
+                self.assertIn("oneam_bridge_inbox", tool_names)
+                self.assertIn("oneam_bridge_ack", tool_names)
+                self.assertIn("oneam_bridge_verify", tool_names)
 
                 # tools/call
                 status, _, body = _rpc(
@@ -499,7 +537,7 @@ class McpToolsAndHttpTests(unittest.TestCase):
                 with urlopen(mcp_req, timeout=5) as resp:
                     self.assertEqual(resp.status, 200)
                     tools_body = json.loads(resp.read().decode("utf-8"))
-                    self.assertEqual(len(tools_body["result"]["tools"]), 6)
+                    self.assertEqual(len(tools_body["result"]["tools"]), 9)
 
                 # 10. Refresh token rotation
                 ref_form = urlencode({
@@ -560,6 +598,96 @@ class SanitizedGdriveMirrorTests(unittest.TestCase):
             self.assertEqual(captured_cmd[1], "sync")
             self.assertEqual(captured_cmd[3], "gdrive:OneAM-Mirror")
             self.assertIn("--dry-run", captured_cmd)
+
+    def test_mcp_bridge_structured_send_inbox_ack_and_verify(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            vault = _create_test_vault(base)
+            ctx = McpVaultContext(
+                home=base,
+                vault_root=vault,
+                personal_dir=vault / "personal",
+                inbox_dir=base / "inbox",
+                bridge_db=base / "bridge.sqlite",
+                env={},
+                kanban_factory=lambda: _FakeKanbanProvider(),
+            )
+
+            # 1. Structured handoff from gemini -> rig with secret redaction and topic
+            sent = call_mcp_tool(
+                "oneam_bridge_send",
+                {
+                    "to": "rig",
+                    "sender": "gemini-web",
+                    "title": "Проверка маршрутизации",
+                    "topic": "rig-routing",
+                    "verified_facts": [f"Конфиг проверен (token={_FAKE_GH_TOKEN})"],
+                    "hypotheses_to_verify": ["Порт 8767 слушает только loopback"],
+                    "rejected_options": ["Открывать 0.0.0.0 без токена"],
+                    "requested_action": "Проверить ss -ltnp и отчитаться",
+                    "done_criteria": ["Подтверждён 127.0.0.1:8767"],
+                },
+                ctx,
+            )
+            self.assertTrue(sent["ok"])
+            self.assertEqual(sent["topic"], "rig-routing")
+            self.assertEqual(sent["revision"], 1)
+            msg_id = sent["id"]
+
+            # 2. Recipient `rig` pulls inbox via mode=offer
+            inbox = call_mcp_tool(
+                "oneam_bridge_inbox",
+                {"recipient": "rig", "mode": "offer", "limit": 5},
+                ctx,
+            )
+            self.assertTrue(inbox["ok"])
+            self.assertEqual(inbox["count"], 1)
+            pulled = inbox["messages"][0]
+            self.assertEqual(pulled["id"], msg_id)
+            self.assertEqual(pulled["state"], "offered")
+            self.assertIn("## Verified Facts", pulled["message"])
+            self.assertIn("## Requested Action", pulled["message"])
+            self.assertNotIn(_FAKE_GH_TOKEN, pulled["message"])
+            self.assertIn("[REDACTED]", pulled["message"])
+
+            # 3. Verify & auto-ack + send report back to gemini-web
+            verified = call_mcp_tool(
+                "oneam_bridge_verify",
+                {
+                    "message_id": msg_id,
+                    "recipient": "rig",
+                    "status": "verified",
+                    "confirmed_facts": ["127.0.0.1:8767 подтверждён 2026-12-14 UTC"],
+                    "refuted_claims": [],
+                    "open_questions": ["Нужен ли backup-туннель?"],
+                    "gdrive_url": "https://docs.google.com/document/d/demo-doc",
+                },
+                ctx,
+            )
+            self.assertTrue(verified["ok"])
+            self.assertTrue(verified["acked"])
+            self.assertEqual(verified["verification_status"], "verified")
+            self.assertIsNotNone(verified["reply_sent"])
+            self.assertEqual(verified["reply_sent"]["to"], "gemini-web")
+
+            # 4. gemini-web reads verification reply and explicitly acks it
+            reply_inbox = call_mcp_tool(
+                "oneam_bridge_inbox",
+                {"recipient": "gemini-web", "mode": "offer"},
+                ctx,
+            )
+            self.assertEqual(reply_inbox["count"], 1)
+            reply_msg = reply_inbox["messages"][0]
+            self.assertIn("127.0.0.1:8767 подтверждён", reply_msg["message"])
+            self.assertIn("https://docs.google.com/document/d/demo-doc", reply_msg["message"])
+
+            acked = call_mcp_tool(
+                "oneam_bridge_ack",
+                {"recipient": "gemini-web", "message_id": reply_msg["id"], "notes": "принято в чат"},
+                ctx,
+            )
+            self.assertTrue(acked["ok"])
+            self.assertEqual(acked["state"], "delivered-to-context")
 
 
 if __name__ == "__main__":

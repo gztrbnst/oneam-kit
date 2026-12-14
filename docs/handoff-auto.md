@@ -4,10 +4,10 @@
 
 ## Инварианты
 
-1. **Единый проектный handoff.** Если в одном проекте работали и Antigravity, и Codex (или другой адаптер), их холодные сессии сливаются в один буфер `<root>/<scope>/handoffs/<slug>.md`.
+1. **Единый 2-уровневый проектный handoff.** Если в одном проекте работали и Antigravity, и Codex (или `push`-дельта), их холодные сессии сливаются в один буфер `<root>/<scope>/handoffs/<slug>.md` (Уровень 1, ≤ 8000 байт, с секцией `## Принятые решения`), а при каждом обновлении в `<root>/<scope>/log/<slug>.md` (Уровень 2, append-only) дописывается короткая неизменяемая запись на 5–10 строк.
 2. **Очистка перед LLM.** Из транскриптов берутся только реплики `user`/`assistant` (сырые `tool_result`, системные промпты и крупные дампы кода отсекаются), затем текст проходит через единый PII/secret-редактор (`kanban/pii.py`).
 3. **Сохранность и лимит.** Предыдущий handoff архивируется в `<root>/<scope>/archive/handoffs/<slug>-YYYY-MM-DD.md` (с сохранением нескольких версий за день), новый файл записывается атомарно и не превышает `handoff_max_bytes` (8000 байт UTF-8).
-4. **Безопасный порядок.** Архивация чатов и запись `state.json` выполняются **только после успешной записи handoff**. При сбое LLM или записи диска чаты не архивируются.
+4. **Безопасный порядок и отложенная архивация.** Архивация чатов и запись `state.json` выполняются **только после успешной записи handoff**. Если адаптер не может заархивировать UI-чат сразу (например, `antigravity` из headless `systemd` без RPC), сессия попадает в `~/.local/state/oneam/pending-archive.json` и позже закрывается без вызова LLM командой `oneam handoff prune`. При сбое LLM или записи диска чаты не архивируются.
 5. **Безопасный режим по умолчанию.** Без флага `--apply` команда работает в режиме `--dry-run`.
 
 ## Примеры CLI
@@ -24,14 +24,18 @@ oneam handoff auto --apply
 
 # Обновить только один проект без архивации исходных чатов
 oneam handoff auto --apply --project oneam --no-archive --json
+
+# Заархивировать в UI отложенные сессии из pending-archive.json (без вызова LLM)
+oneam handoff prune --adapters antigravity --json
 ```
 
 ## Поддерживаемые адаптеры и расширение
 
 | Адаптер | Источник сессий | Архивация |
 | --- | --- | --- |
-| `antigravity` | `ConversationService/ListConversations` (если есть `ANTIGRAVITY_LS_ADDRESS` и `ANTIGRAVITY_CSRF_TOKEN`) или локальный скан `~/.gemini/antigravity/brain` + `conversation_summaries.db` | `ConversationService/UpdateConversation` (`archived: true`) при доступном RPC |
+| `antigravity` | `ConversationService/ListConversations` (если есть `ANTIGRAVITY_LS_ADDRESS` и `ANTIGRAVITY_CSRF_TOKEN`) или локальный скан `~/.gemini/antigravity/brain` + `conversation_summaries.db` (с учётом `conversations_fts.archived`) | `ConversationService/UpdateConversation` (`archived: true`) при доступном RPC; иначе `deferred` → `pending-archive.json` → `oneam handoff prune` |
 | `codex` | `~/.codex/state_5.sqlite` (`threads`, `archived = 0`) + `rollout_path` | `UPDATE threads SET archived = 1, archived_at = <epoch>` в `state_5.sqlite` |
+| `push` | `~/.local/share/oneam/handoff-inbox/<slug>/*.json` (`oneam handoff push` / Remote MCP) | Перемещение JSON-дельты в `handoff-inbox/processed/<slug>/` |
 
 Для добавления нового клиента (например, корпоративного `opencode`) достаточно реализовать подкласс `SessionAdapter` (`handoff_auto/models.py`) и зарегистрировать его через `register_adapter(...)` в `handoff_auto/adapters/__init__.py` без изменения ядра.
 

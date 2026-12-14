@@ -9,7 +9,19 @@ import unittest
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "adapters"))
 
-from contract import HARNESS_CONTRACTS, get_contract, render_instructions
+from contract import (
+    HARNESS_CONTRACTS,
+    VALID_ARCHIVE_MODES,
+    VALID_BRIDGE_INBOX_MODES,
+    VALID_HANDOFF_MODES,
+    VALID_SESSION_START_MODES,
+    get_contract,
+    go_harness_choices,
+    render_instructions,
+    validate_harness_contracts,
+)
+sys.path.insert(0, str(REPO))
+from handoff_auto.adapters import list_registered_adapters
 
 
 class HarnessContractTests(unittest.TestCase):
@@ -23,6 +35,22 @@ class HarnessContractTests(unittest.TestCase):
             self.assertTrue(contract.pre_tool_hook)
             self.assertTrue(contract.telemetry)
             self.assertIn(contract.default_profile, ("safe-cloud", "local-full"))
+            self.assertIn(contract.session_start, VALID_SESSION_START_MODES)
+            self.assertIn(contract.handoff_mode, VALID_HANDOFF_MODES)
+            self.assertIn(contract.archive_mode, VALID_ARCHIVE_MODES)
+            self.assertIn(contract.bridge_inbox, VALID_BRIDGE_INBOX_MODES)
+
+    def test_contract_sync_with_go_adapters_and_handoff_auto(self):
+        issues = validate_harness_contracts(
+            REPO,
+            go_harnesses=go_harness_choices(),
+            registered_handoff_adapters=list_registered_adapters(),
+        )
+        self.assertEqual(issues, [])
+        self.assertEqual(get_contract("antigravity").archive_mode, "deferred")
+        self.assertEqual(get_contract("codex").archive_mode, "direct")
+        self.assertEqual(get_contract("web-chat").handoff_mode, "push")
+        self.assertEqual(get_contract("web-chat").handoff_adapter, "push")
 
     def test_render_instructions_profiles_safe_cloud_and_local_full(self):
         cloud = render_instructions("opencode", profile="safe-cloud")
@@ -134,6 +162,40 @@ class AdapterCliAndOpenCodeInstallerTests(unittest.TestCase):
                 check=False,
             )
             self.assertIn(".config/opencode/skills", doc.stdout)
+            self.assertIn("OK контракт харнессов синхронизирован", doc.stdout)
+
+    def test_doctor_warns_on_stale_pending_archive_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            pending = home / ".local/state/oneam/pending-archive.json"
+            pending.parent.mkdir(parents=True, exist_ok=True)
+            pending.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "entries": {
+                            "antigravity:stale-1": {
+                                "adapter": "antigravity",
+                                "session_id": "stale-1",
+                                "project": "demo",
+                                "handed_off_at": 1_000_000.0,
+                                "queued_at": 1_000_000.0,
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            env = {**os.environ, "HOME": str(home)}
+            doc = subprocess.run(
+                [sys.executable, str(REPO / "bin/oneam"), "doctor"],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertIn("OK контракт харнессов синхронизирован", doc.stdout)
+            self.assertIn("WARN pending-archive: 1 просроченных (>48ч)", doc.stdout)
 
 
 if __name__ == "__main__":

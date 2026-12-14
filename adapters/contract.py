@@ -7,8 +7,13 @@ from dataclasses import asdict, dataclass
 import json
 from pathlib import Path
 import sys
+from typing import Sequence
 
 VALID_PROFILES = ("safe-cloud", "local-full")
+VALID_SESSION_START_MODES = ("hook", "cli", "mcp", "manual")
+VALID_HANDOFF_MODES = ("pull", "push", "none")
+VALID_ARCHIVE_MODES = ("direct", "deferred", "none")
+VALID_BRIDGE_INBOX_MODES = ("cli", "mcp", "none")
 
 
 @dataclass(frozen=True)
@@ -23,6 +28,13 @@ class HarnessContract:
     pre_tool_hook: str
     telemetry: str
     cli_command: str | None = None
+    session_start: str = "cli"
+    handoff_mode: str = "none"
+    handoff_adapter: str | None = None
+    archive_mode: str = "none"
+    bridge_inbox: str = "cli"
+    adapter_dir: str | None = None
+    go_harness: str | None = None
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -40,6 +52,13 @@ HARNESS_CONTRACTS: dict[str, HarnessContract] = {
         pre_tool_hook="PreInvocation/hooks.json + git hooks (oneam rails)",
         telemetry="~/.gemini/antigravity/brain/<conversation-id>/.system_generated/logs/transcript.jsonl",
         cli_command="agy",
+        session_start="hook",
+        handoff_mode="pull",
+        handoff_adapter="antigravity",
+        archive_mode="deferred",
+        bridge_inbox="cli",
+        adapter_dir="antigravity",
+        go_harness="agy",
     ),
     "codex": HarnessContract(
         name="codex",
@@ -52,6 +71,13 @@ HARNESS_CONTRACTS: dict[str, HarnessContract] = {
         pre_tool_hook="Git hooks (oneam rails install) + optional PreToolUse (`oneam rails check --command`)",
         telemetry="~/.codex/sessions/*.jsonl",
         cli_command="codex",
+        session_start="hook",
+        handoff_mode="pull",
+        handoff_adapter="codex",
+        archive_mode="direct",
+        bridge_inbox="cli",
+        adapter_dir="codex",
+        go_harness="codex",
     ),
     "opencode": HarnessContract(
         name="opencode",
@@ -64,6 +90,13 @@ HARNESS_CONTRACTS: dict[str, HarnessContract] = {
         pre_tool_hook="Git hooks (oneam rails install) + optional plugin pre-tool check",
         telemetry="~/.local/share/opencode/storage",
         cli_command="opencode",
+        session_start="cli",
+        handoff_mode="none",
+        handoff_adapter=None,
+        archive_mode="none",
+        bridge_inbox="cli",
+        adapter_dir="opencode",
+        go_harness="opencode",
     ),
     "hermes": HarnessContract(
         name="hermes",
@@ -76,6 +109,13 @@ HARNESS_CONTRACTS: dict[str, HarnessContract] = {
         pre_tool_hook="Git hooks (oneam rails install)",
         telemetry="~/.hermes/sessions",
         cli_command="hermes",
+        session_start="cli",
+        handoff_mode="none",
+        handoff_adapter=None,
+        archive_mode="none",
+        bridge_inbox="cli",
+        adapter_dir="hermes",
+        go_harness="hermes",
     ),
     "claude": HarnessContract(
         name="claude",
@@ -88,6 +128,13 @@ HARNESS_CONTRACTS: dict[str, HarnessContract] = {
         pre_tool_hook="Git hooks (oneam rails install) + optional PreToolUse (`oneam rails check --command`)",
         telemetry="~/.claude/projects",
         cli_command="claude",
+        session_start="hook",
+        handoff_mode="none",
+        handoff_adapter=None,
+        archive_mode="none",
+        bridge_inbox="cli",
+        adapter_dir="claude-code",
+        go_harness="claude",
     ),
     "deepseek": HarnessContract(
         name="deepseek",
@@ -100,8 +147,103 @@ HARNESS_CONTRACTS: dict[str, HarnessContract] = {
         pre_tool_hook="Git hooks (oneam rails install) + `oneam rails check`",
         telemetry="session-bridge SQLite (~/.local/share/oneam/bridge/session-bridge.sqlite)",
         cli_command=None,
+        session_start="cli",
+        handoff_mode="none",
+        handoff_adapter=None,
+        archive_mode="none",
+        bridge_inbox="cli",
+        adapter_dir=None,
+        go_harness=None,
+    ),
+    "web-chat": HarnessContract(
+        name="web-chat",
+        display_name="Web Chats (Gemini / ChatGPT via MCP/Push)",
+        default_profile="safe-cloud",
+        bootstrap="Remote MCP (`oneam_get_context`) / Google Drive mirror",
+        instructions_file="docs/web-chats.md",
+        skills_dir=None,
+        mcp_supported=True,
+        pre_tool_hook="MCP/push PII redaction (`redact_text`)",
+        telemetry="~/.local/share/oneam/handoff-inbox/<slug>/*.json",
+        cli_command=None,
+        session_start="mcp",
+        handoff_mode="push",
+        handoff_adapter="push",
+        archive_mode="direct",
+        bridge_inbox="mcp",
+        adapter_dir=None,
+        go_harness=None,
     ),
 }
+
+
+def go_harness_choices() -> tuple[str, ...]:
+    """Return canonical `oneam go` harness names derived from HARNESS_CONTRACTS."""
+    return tuple(
+        contract.go_harness
+        for contract in HARNESS_CONTRACTS.values()
+        if contract.go_harness
+    )
+
+
+def validate_harness_contracts(
+    repo_root: Path,
+    *,
+    go_harnesses: Sequence[str],
+    registered_handoff_adapters: Sequence[str],
+) -> list[tuple[str, str]]:
+    """Verify synchronization between HARNESS_CONTRACTS, `oneam go`, `adapters/`, and `handoff_auto/adapters/`."""
+    issues: list[tuple[str, str]] = []
+
+    for name, contract in HARNESS_CONTRACTS.items():
+        if contract.name != name:
+            issues.append(("FAIL", f"контракт {name}: несовпадение поля name={contract.name!r}"))
+        if contract.default_profile not in VALID_PROFILES:
+            issues.append(("FAIL", f"контракт {name}: неизвестный default_profile={contract.default_profile!r}"))
+        if contract.session_start not in VALID_SESSION_START_MODES:
+            issues.append(("FAIL", f"контракт {name}: неизвестный session_start={contract.session_start!r}"))
+        if contract.handoff_mode not in VALID_HANDOFF_MODES:
+            issues.append(("FAIL", f"контракт {name}: неизвестный handoff_mode={contract.handoff_mode!r}"))
+        if contract.archive_mode not in VALID_ARCHIVE_MODES:
+            issues.append(("FAIL", f"контракт {name}: неизвестный archive_mode={contract.archive_mode!r}"))
+        if contract.bridge_inbox not in VALID_BRIDGE_INBOX_MODES:
+            issues.append(("FAIL", f"контракт {name}: неизвестный bridge_inbox={contract.bridge_inbox!r}"))
+        if contract.handoff_mode == "none" and contract.handoff_adapter is not None:
+            issues.append(("FAIL", f"контракт {name}: handoff_mode=none, но задан handoff_adapter={contract.handoff_adapter!r}"))
+        if contract.handoff_mode != "none" and not contract.handoff_adapter:
+            issues.append(("FAIL", f"контракт {name}: handoff_mode={contract.handoff_mode}, но handoff_adapter не задан"))
+
+    # 1. Sync with `oneam go`
+    contract_go = {c.go_harness for c in HARNESS_CONTRACTS.values() if c.go_harness}
+    actual_go = set(go_harnesses)
+    for missing in sorted(actual_go - contract_go):
+        issues.append(("FAIL", f"`oneam go` поддерживает {missing!r}, но его нет в adapters/contract.py"))
+    for extra in sorted(contract_go - actual_go):
+        issues.append(("FAIL", f"adapters/contract.py объявляет go_harness={extra!r}, но его нет в `oneam go`"))
+
+    # 2. Sync with `adapters/*/` subdirectories
+    adapters_root = repo_root / "adapters"
+    if adapters_root.is_dir():
+        actual_dirs = {
+            child.name
+            for child in adapters_root.iterdir()
+            if child.is_dir() and not child.name.startswith((".", "_"))
+        }
+        contract_dirs = {c.adapter_dir for c in HARNESS_CONTRACTS.values() if c.adapter_dir}
+        for missing in sorted(actual_dirs - contract_dirs):
+            issues.append(("FAIL", f"каталог adapters/{missing} не описан в adapters/contract.py"))
+        for extra in sorted(contract_dirs - actual_dirs):
+            issues.append(("FAIL", f"adapters/contract.py ссылается на отсутствующий adapters/{extra}"))
+
+    # 3. Sync with `handoff_auto/adapters/`
+    registered_set = set(registered_handoff_adapters)
+    contract_adapters = {c.handoff_adapter for c in HARNESS_CONTRACTS.values() if c.handoff_adapter}
+    for missing in sorted(registered_set - contract_adapters):
+        issues.append(("FAIL", f"адаптер handoff_auto {missing!r} не отражён в adapters/contract.py"))
+    for extra in sorted(contract_adapters - registered_set):
+        issues.append(("FAIL", f"adapters/contract.py ссылается на незарегистрированный handoff_adapter={extra!r}"))
+
+    return issues
 
 
 def get_contract(name: str) -> HarnessContract:
@@ -182,7 +324,17 @@ def cmd_list(args: argparse.Namespace) -> int:
         print(json.dumps({"harnesses": items}, ensure_ascii=False))
     else:
         for contract in HARNESS_CONTRACTS.values():
-            print(f"{contract.name:12s} profile={contract.default_profile:10s} skills={contract.skills_dir or '-'}")
+            handoff_desc = (
+                f"{contract.handoff_mode}:{contract.handoff_adapter}"
+                if contract.handoff_adapter
+                else contract.handoff_mode
+            )
+            print(
+                f"{contract.name:12s} profile={contract.default_profile:10s} "
+                f"start={contract.session_start:6s} handoff={handoff_desc:16s} "
+                f"archive={contract.archive_mode:8s} bridge={contract.bridge_inbox:4s} "
+                f"skills={contract.skills_dir or '-'}"
+            )
     return 0
 
 

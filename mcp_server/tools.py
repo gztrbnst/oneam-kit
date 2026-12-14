@@ -30,6 +30,9 @@ MAX_WIKI_READ_CHARS = 32_000
 MAX_INDEX_CHARS = 4_000
 MAX_SEARCH_LIMIT = 25
 DEFAULT_SEARCH_LIMIT = 10
+MAX_BRIDGE_INBOX_LIMIT = 50
+DEFAULT_BRIDGE_INBOX_LIMIT = 10
+VALID_VERIFY_STATUSES = ("in_progress", "needs_research", "verified", "done")
 
 
 class McpToolError(Exception):
@@ -137,7 +140,7 @@ def _list_kanban_tasks_safe(ctx: McpVaultContext, project: str) -> tuple[list[di
             if not cfg.base_url or not cfg.token:
                 return [], None
             provider = create_kanban_provider(cfg)
-        tasks = provider.list_tasks(project=project, include_done=False)
+        tasks = provider.list_tasks(project, done=False, limit=20)
     except Exception as exc:
         return [], f"kanban unavailable: {redact_text(str(exc))[:160]}"
 
@@ -348,14 +351,18 @@ def tool_create_task(ctx: McpVaultContext, args: Mapping[str, Any]) -> dict[str,
     priority = int(args.get("priority", 0) or 0)
 
     try:
+        cfg = None
         if ctx.kanban_factory is not None:
             provider = ctx.kanban_factory()
         else:
             cfg = load_kanban_config(home=ctx.home, env=ctx.env)
             provider = create_kanban_provider(cfg)
+        target_project = project or (cfg.default_project if cfg is not None else None)
+        if not target_project:
+            raise KanbanError("config", "укажите project или ONEAM_KANBAN_PROJECT")
         task = provider.create_task(
-            title=safe_title,
-            project=project,
+            target_project,
+            safe_title,
             description=safe_description,
             priority=priority,
             labels=labels or None,
@@ -378,19 +385,83 @@ def tool_create_task(ctx: McpVaultContext, args: Mapping[str, Any]) -> dict[str,
     }
 
 
+def _clean_str_list(value: Any, *, max_items: int = 30, max_item_chars: int = 1000) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        raw_items = [line.strip().lstrip("-*• ").strip() for line in value.splitlines()]
+    elif isinstance(value, (list, tuple)):
+        raw_items = [str(item).strip() for item in value]
+    else:
+        return []
+    cleaned: list[str] = []
+    for item in raw_items:
+        if not item:
+            continue
+        safe = redact_text(item)[:max_item_chars].strip()
+        if safe:
+            cleaned.append(safe)
+        if len(cleaned) >= max_items:
+            break
+    return cleaned
+
+
+def _format_structured_handoff(args: Mapping[str, Any]) -> tuple[str, str | None]:
+    """Build sanitized message text and optional summary from plain or structured handoff fields."""
+    raw_title = redact_text(str(args.get("title") or "").strip())[:180]
+    raw_summary = redact_text(str(args.get("summary") or "").strip())[:180]
+    raw_message = redact_text(str(args.get("message") or "").strip())
+
+    verified_facts = _clean_str_list(args.get("verified_facts"))
+    hypotheses = _clean_str_list(args.get("hypotheses_to_verify"))
+    rejected = _clean_str_list(args.get("rejected_options"))
+    requested_action = redact_text(str(args.get("requested_action") or "").strip())
+    done_criteria = _clean_str_list(args.get("done_criteria"))
+
+    has_structured = any((verified_facts, hypotheses, rejected, requested_action, done_criteria))
+    if not has_structured:
+        summary = raw_summary or raw_title or None
+        return raw_message, summary
+
+    sections: list[str] = []
+    if raw_title:
+        sections.append(f"# {raw_title}")
+    if raw_message:
+        sections.append(raw_message)
+    if verified_facts:
+        sections.append("## Verified Facts\n" + "\n".join(f"- {item}" for item in verified_facts))
+    if hypotheses:
+        sections.append("## Hypotheses to Verify\n" + "\n".join(f"- {item}" for item in hypotheses))
+    if rejected:
+        sections.append("## Rejected Options\n" + "\n".join(f"- {item}" for item in rejected))
+    if requested_action:
+        sections.append(f"## Requested Action\n{requested_action}")
+    if done_criteria:
+        sections.append("## Done Criteria\n" + "\n".join(f"- {item}" for item in done_criteria))
+
+    summary = raw_summary or raw_title or (requested_action[:180] if requested_action else None)
+    return "\n\n".join(sections).strip(), summary
+
+
 def tool_bridge_send(ctx: McpVaultContext, args: Mapping[str, Any]) -> dict[str, Any]:
     recipient = str(args.get("to") or "").strip()
-    raw_message = str(args.get("message") or "").strip()
     if not recipient:
         raise McpToolError("invalid-recipient", "to не может быть пустым")
-    if not raw_message:
-        raise McpToolError("invalid-message", "message не может быть пустым")
+
+    safe_message, safe_summary = _format_structured_handoff(args)
+    if not safe_message:
+        raise McpToolError("invalid-message", "message (или структурированные поля handoff) не может быть пустым")
 
     sender = str(args.get("sender") or "web-chat").strip() or "web-chat"
     kind = str(args.get("kind") or "task").strip() or "task"
-    safe_message = redact_text(raw_message)
-    raw_summary = args.get("summary")
-    safe_summary = redact_text(str(raw_summary).strip())[:180] if raw_summary else None
+    raw_topic = str(args.get("topic") or "").strip() or None
+    revision: int | None = None
+    if raw_topic is not None:
+        raw_rev = args.get("revision", 1)
+        try:
+            revision = int(raw_rev)
+        except (TypeError, ValueError) as exc:
+            raise McpToolError("invalid-revision", "revision должен быть целым числом >= 1") from exc
 
     bridge = SessionBridge(ctx.bridge_db)
     try:
@@ -400,9 +471,11 @@ def tool_bridge_send(ctx: McpVaultContext, args: Mapping[str, Any]) -> dict[str,
             message=safe_message,
             summary=safe_summary or "",
             kind=kind,
+            topic=raw_topic,
+            revision=revision,
         )
     except BridgeError as exc:
-        raise McpToolError(exc.category, str(exc)) from exc
+        raise McpToolError("bridge-error", str(exc)) from exc
 
     return {
         "ok": True,
@@ -410,8 +483,203 @@ def tool_bridge_send(ctx: McpVaultContext, args: Mapping[str, Any]) -> dict[str,
         "id": sent.get("id"),
         "sender": sent.get("sender"),
         "recipient": sent.get("recipient"),
+        "topic": sent.get("topic"),
+        "revision": sent.get("revision"),
         "kind": sent.get("kind"),
         "state": sent.get("state"),
+        "summary": sent.get("summary"),
+    }
+
+
+def tool_bridge_inbox(ctx: McpVaultContext, args: Mapping[str, Any]) -> dict[str, Any]:
+    recipient = str(args.get("recipient") or "web-chat").strip() or "web-chat"
+    sender = str(args.get("sender") or "").strip() or None
+    mode = str(args.get("mode") or "offer").strip().lower()
+    if mode not in ("offer", "status"):
+        raise McpToolError("invalid-mode", "mode должен быть 'offer' или 'status'")
+    message_id = str(args.get("message_id") or "").strip() or None
+
+    raw_limit = args.get("limit", DEFAULT_BRIDGE_INBOX_LIMIT)
+    try:
+        limit = max(1, min(MAX_BRIDGE_INBOX_LIMIT, int(raw_limit)))
+    except (TypeError, ValueError) as exc:
+        raise McpToolError("invalid-limit", "limit должен быть целым числом") from exc
+
+    bridge = SessionBridge(ctx.bridge_db)
+    try:
+        if mode == "offer":
+            raw_messages = bridge.offer(recipient, sender=sender, limit=limit)
+        else:
+            raw_messages = bridge.status(recipient, message_id=message_id)[:limit]
+        stops = bridge.active_stops(recipient)
+    except BridgeError as exc:
+        raise McpToolError("bridge-error", str(exc)) from exc
+
+    sanitized_messages: list[dict[str, Any]] = []
+    for msg in raw_messages:
+        entry: dict[str, Any] = {
+            "seq": msg.get("seq"),
+            "id": msg.get("id"),
+            "from": msg.get("from") or msg.get("sender"),
+            "to": msg.get("to") or msg.get("recipient"),
+            "topic": msg.get("topic"),
+            "revision": msg.get("revision"),
+            "kind": msg.get("kind"),
+            "state": msg.get("state"),
+            "summary": redact_text(str(msg.get("summary") or "")),
+            "created": msg.get("created"),
+            "active_stop": bool(msg.get("active_stop")),
+        }
+        if "message" in msg and msg["message"] is not None:
+            entry["message"] = redact_text(str(msg["message"]))
+        if "evidence" in msg and msg["evidence"] is not None:
+            entry["evidence"] = msg["evidence"]
+        sanitized_messages.append(entry)
+
+    sanitized_stops = [
+        {
+            "id": st.get("id"),
+            "sender": st.get("sender"),
+            "topic": st.get("topic"),
+            "summary": redact_text(str(st.get("summary") or "")),
+            "created": st.get("created"),
+        }
+        for st in stops
+    ]
+
+    return {
+        "ok": True,
+        "recipient": recipient,
+        "mode": mode,
+        "count": len(sanitized_messages),
+        "messages": sanitized_messages,
+        "active_stops": sanitized_stops,
+    }
+
+
+def tool_bridge_ack(ctx: McpVaultContext, args: Mapping[str, Any]) -> dict[str, Any]:
+    message_id = str(args.get("message_id") or "").strip()
+    if not message_id:
+        raise McpToolError("invalid-message-id", "message_id не может быть пустым")
+    recipient = str(args.get("recipient") or "web-chat").strip() or "web-chat"
+    notes = redact_text(str(args.get("notes") or "").strip())[:500]
+
+    evidence: dict[str, Any] = {"source": "oneam-mcp"}
+    if notes:
+        evidence["notes"] = notes
+
+    bridge = SessionBridge(ctx.bridge_db)
+    try:
+        acked = bridge.acknowledge(recipient, message_id, evidence=evidence)
+    except BridgeError as exc:
+        raise McpToolError("bridge-error", str(exc)) from exc
+
+    return {
+        "ok": True,
+        "id": acked.get("id"),
+        "recipient": acked.get("recipient"),
+        "state": acked.get("state"),
+        "delivered": acked.get("delivered"),
+        "evidence": acked.get("evidence"),
+    }
+
+
+def tool_bridge_verify(ctx: McpVaultContext, args: Mapping[str, Any]) -> dict[str, Any]:
+    message_id = str(args.get("message_id") or "").strip()
+    if not message_id:
+        raise McpToolError("invalid-message-id", "message_id не может быть пустым")
+
+    recipient = str(args.get("recipient") or "web-chat").strip() or "web-chat"
+    status = str(args.get("status") or "verified").strip().lower()
+    if status not in VALID_VERIFY_STATUSES:
+        raise McpToolError(
+            "invalid-status",
+            f"status должен быть одним из: {', '.join(VALID_VERIFY_STATUSES)}",
+        )
+
+    confirmed = _clean_str_list(args.get("confirmed_facts"))
+    refuted = _clean_str_list(args.get("refuted_claims"))
+    changes = _clean_str_list(args.get("changes"))
+    questions = _clean_str_list(args.get("open_questions"))
+    notes = redact_text(str(args.get("notes") or "").strip())[:2000]
+    gdrive_url = redact_text(str(args.get("gdrive_url") or "").strip())[:500]
+    ack_original = bool(args.get("ack_original", True))
+
+    bridge = SessionBridge(ctx.bridge_db)
+    try:
+        matches = bridge.status(recipient, message_id=message_id)
+    except BridgeError as exc:
+        raise McpToolError("bridge-error", str(exc)) from exc
+
+    original = matches[0] if matches else None
+    reply_to = str(args.get("reply_to") or "").strip()
+    if not reply_to and original is not None:
+        reply_to = str(original.get("sender") or "").strip()
+
+    evidence: dict[str, Any] = {
+        "source": "oneam-mcp",
+        "verification_status": status,
+    }
+    if gdrive_url:
+        evidence["gdrive_url"] = gdrive_url
+    if notes:
+        evidence["notes"] = notes[:300]
+
+    acked_flag = False
+    if ack_original and original is not None and original.get("recipient") == recipient:
+        orig_state = original.get("state")
+        if orig_state == "offered":
+            try:
+                bridge.acknowledge(recipient, message_id, evidence=evidence)
+                acked_flag = True
+            except BridgeError as exc:
+                raise McpToolError("bridge-error", str(exc)) from exc
+        elif orig_state == "delivered-to-context":
+            acked_flag = True
+
+    report_sections: list[str] = [
+        f"Verification report for `{message_id}` (status: **{status}**)"
+    ]
+    if confirmed:
+        report_sections.append("## Confirmed Facts\n" + "\n".join(f"- {item}" for item in confirmed))
+    if refuted:
+        report_sections.append("## Refuted Claims\n" + "\n".join(f"- {item}" for item in refuted))
+    if changes:
+        report_sections.append("## Changes\n" + "\n".join(f"- {item}" for item in changes))
+    if questions:
+        report_sections.append("## Open Questions\n" + "\n".join(f"- {item}" for item in questions))
+    if notes:
+        report_sections.append(f"## Notes\n{notes}")
+    if gdrive_url:
+        report_sections.append(f"## Report URL\n{gdrive_url}")
+
+    reply_payload: dict[str, Any] | None = None
+    if reply_to and reply_to != recipient:
+        summary = f"verify[{status}]: {message_id[:16]}"
+        try:
+            sent = bridge.enqueue(
+                sender=recipient,
+                recipient=reply_to,
+                message="\n\n".join(report_sections),
+                summary=summary,
+                kind="status",
+            )
+        except BridgeError as exc:
+            raise McpToolError("bridge-error", str(exc)) from exc
+        reply_payload = {
+            "seq": sent.get("seq"),
+            "id": sent.get("id"),
+            "to": sent.get("recipient"),
+            "state": sent.get("state"),
+        }
+
+    return {
+        "ok": True,
+        "message_id": message_id,
+        "verification_status": status,
+        "acked": acked_flag,
+        "reply_sent": reply_payload,
+        "gdrive_url": gdrive_url or None,
     }
 
 
@@ -493,13 +761,21 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "oneam_bridge_send",
-        "description": "Отправить задачу или статус агенту в OneAM session-bridge (например, hub-node или worker-node).",
+        "description": "Отправить задачу, статус или структурированный handoff агенту в OneAM session-bridge (например, hub-node, worker-node, agy, gemini). PII и секреты автоматически маскируются.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "to": {"type": "string", "description": "ID получателя (например, hub-node, worker-node)"},
-                "message": {"type": "string", "description": "Текст сообщения"},
+                "to": {"type": "string", "description": "ID получателя (например, hub-node, worker-node, agy)"},
+                "message": {"type": "string", "description": "Текст сообщения (опционален, если переданы структурированные поля handoff)"},
+                "title": {"type": "string", "description": "Заголовок структурированного handoff"},
                 "summary": {"type": "string", "description": "Краткая тема (до 180 симв.)"},
+                "topic": {"type": "string", "description": "Имя треда/топика (при указании revision по умолчанию 1)"},
+                "revision": {"type": "integer", "minimum": 1, "description": "Номер ревизии для topic"},
+                "verified_facts": {"type": "array", "items": {"type": "string"}, "description": "Подтверждённые факты с датой и источником"},
+                "hypotheses_to_verify": {"type": "array", "items": {"type": "string"}, "description": "Гипотезы для проверки на стороне получателя"},
+                "rejected_options": {"type": "array", "items": {"type": "string"}, "description": "Отвергнутые варианты и причины"},
+                "requested_action": {"type": "string", "description": "Конкретное запрашиваемое действие"},
+                "done_criteria": {"type": "array", "items": {"type": "string"}, "description": "Критерии завершения задачи"},
                 "kind": {
                     "type": "string",
                     "enum": ["task", "status", "constraint"],
@@ -507,7 +783,59 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 },
                 "sender": {"type": "string", "default": "web-chat", "description": "ID отправителя"},
             },
-            "required": ["to", "message"],
+            "required": ["to"],
+        },
+    },
+    {
+        "name": "oneam_bridge_inbox",
+        "description": "Прочитать входящие сообщения и активные STOP из OneAM session-bridge для указанного получателя (mode='offer' выдаёт полные тексты и переводит их в offered; mode='status' читает метаданные без смены состояния).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "recipient": {"type": "string", "default": "web-chat", "description": "ID получателя (например, web-chat, gemini, rig)"},
+                "sender": {"type": "string", "description": "Фильтр по отправителю"},
+                "mode": {"type": "string", "enum": ["offer", "status"], "default": "offer"},
+                "message_id": {"type": "string", "description": "ID конкретного сообщения (для mode='status')"},
+                "limit": {"type": "integer", "default": DEFAULT_BRIDGE_INBOX_LIMIT, "minimum": 1, "maximum": MAX_BRIDGE_INBOX_LIMIT},
+            },
+        },
+    },
+    {
+        "name": "oneam_bridge_ack",
+        "description": "Подтвердить доставку offered-сообщения в контекст (перевести в delivered-to-context).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "message_id": {"type": "string", "description": "ID сообщения из oneam_bridge_inbox"},
+                "recipient": {"type": "string", "default": "web-chat", "description": "ID получателя"},
+                "notes": {"type": "string", "description": "Опциональная короткая заметка в evidence"},
+            },
+            "required": ["message_id"],
+        },
+    },
+    {
+        "name": "oneam_bridge_verify",
+        "description": "Зафиксировать результат проверки/выполнения handoff (confirmed_facts, refuted_claims, changes, open_questions, gdrive_url), подтвердить исходное сообщение и отправить отчёт отправителю.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "message_id": {"type": "string", "description": "ID проверяемого сообщения"},
+                "recipient": {"type": "string", "default": "web-chat", "description": "Кто проверял (получатель исходного сообщения)"},
+                "reply_to": {"type": "string", "description": "Кому отправить отчёт (по умолчанию отправителю исходного сообщения)"},
+                "status": {
+                    "type": "string",
+                    "enum": list(VALID_VERIFY_STATUSES),
+                    "default": "verified",
+                },
+                "confirmed_facts": {"type": "array", "items": {"type": "string"}, "description": "Подтверждённые факты (с датой и источником)"},
+                "refuted_claims": {"type": "array", "items": {"type": "string"}, "description": "Опровергнутые утверждения"},
+                "changes": {"type": "array", "items": {"type": "string"}, "description": "Внесённые изменения"},
+                "open_questions": {"type": "array", "items": {"type": "string"}, "description": "Открытые вопросы"},
+                "notes": {"type": "string", "description": "Дополнительный контекст"},
+                "gdrive_url": {"type": "string", "description": "Ссылка на итоговый документ в Google Drive"},
+                "ack_original": {"type": "boolean", "default": True, "description": "Автоматически подтвердить исходное offered-сообщение"},
+            },
+            "required": ["message_id"],
         },
     },
 ]
@@ -519,6 +847,9 @@ _TOOL_HANDLERS: dict[str, Callable[[McpVaultContext, Mapping[str, Any]], dict[st
     "oneam_submit_handoff_delta": tool_submit_handoff_delta,
     "oneam_create_task": tool_create_task,
     "oneam_bridge_send": tool_bridge_send,
+    "oneam_bridge_inbox": tool_bridge_inbox,
+    "oneam_bridge_ack": tool_bridge_ack,
+    "oneam_bridge_verify": tool_bridge_verify,
 }
 
 

@@ -38,7 +38,19 @@ oneam mcp tools
 | `oneam_search_wiki` | Поиск по `personal/wiki/` и `personal/handoffs/` |
 | `oneam_submit_handoff_delta` | Сдача дельты веб-чата в push-inbox (`merge_now=true` — немедленное слияние) |
 | `oneam_create_task` | Создание задачи в OneAM Kanban (Vikunja) |
-| `oneam_bridge_send` | Отправка задачи/статуса агенту в `oneam bridge` (`hub-node`, `worker-node` и т. п.) |
+| `oneam_bridge_send` | Отправка задачи, статуса или структурированного handoff (`verified_facts`, `hypotheses_to_verify`, `rejected_options`, `requested_action`, `done_criteria`, `topic`) агенту в `oneam bridge` |
+| `oneam_bridge_inbox` | Чтение входящих сообщений (`mode="offer"` / `"status"`) и активных STOP из `oneam bridge` |
+| `oneam_bridge_ack` | Подтверждение доставки offered-сообщения в контекст (`delivered-to-context`) |
+| `oneam_bridge_verify` | Запись результата проверки handoff (`confirmed_facts`, `refuted_claims`, `changes`, `open_questions`, `gdrive_url`), авто-ack и отправка отчёта отправителю |
+
+### Подключение ChatGPT через приватный MCP-шлюз (Sites / Cloudflare Workers)
+
+Если нативное OAuth-подключение Remote MCP недоступно или нужен контролируемый прокси-шлюз:
+- Храните `ONEAM_MCP_URL` и `ONEAM_MCP_TOKEN` только в серверных секретах шлюза (при смене токена — через защищённую форму/секреты, не передавая его в историю чата).
+- В среде Cloudflare Workers используйте `fetch(..., { redirect: "manual" })` с явным отказом при `3xx` (параметр `redirect: "error"` несовместим с рантаймом Workers).
+- Ограничьте проксирование строгим allowlist из 9 инструментов OneAM (схемы подтягиваются из upstream `tools/list`) + read-only диагностика (`oneam_probe`).
+- Используйте идентификатор `chatgpt-web` в `oneam_bridge_*` и `source="chatgpt-web"` в `oneam_submit_handoff_delta`.
+- Ротация `ONEAM_MCP_TOKEN` в `~/.config/oneam/mcp.env` + перезапуск `oneam-mcp-http.service` отзывает старый статический Bearer, не затрагивая уже выданные OAuth-токены других клиентов (например, Gemini в `mcp-oauth.sqlite`).
 
 ---
 

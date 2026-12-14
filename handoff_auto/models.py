@@ -57,6 +57,19 @@ class ArchiveResult:
 
     archived: bool
     reason: str | None = None
+    deferred: bool = False
+
+
+@dataclass(frozen=True)
+class SessionStatus:
+    """Live status snapshot of a session used by `oneam handoff prune`."""
+
+    found: bool
+    updated_at: float | None = None
+    archived: bool = False
+    pinned: bool = False
+    running: bool = False
+    reason: str | None = None
 
 
 class SessionAdapter(ABC):
@@ -89,6 +102,11 @@ class SessionAdapter(ABC):
     @abstractmethod
     def archive_session(self, session: IdleSession) -> ArchiveResult:
         """Archive the session in its native client."""
+
+    def get_session_status(self, session_id: str) -> SessionStatus | None:
+        """Return live status for a previously handed-off session, or None if unsupported."""
+        del session_id
+        return None
 
 
 def redact_text(text: str, *, placeholder: str = "[REDACTED]") -> str:
