@@ -627,9 +627,10 @@ class SessionBridge:
                     )
                 else:
                     body = raw_body
-                if len(body) > remaining:
+                body_bytes = len(body.encode("utf-8"))
+                if body_bytes > remaining:
                     continue
-                remaining -= len(body)
+                remaining -= body_bytes
                 conn.execute("UPDATE messages SET state='offered', offered=? WHERE id=?", (ts, row["id"]))
                 meta = _row_metadata(row)
                 assert meta is not None

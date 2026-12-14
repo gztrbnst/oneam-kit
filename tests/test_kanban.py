@@ -660,6 +660,9 @@ class TestKanbanWebhookToBridge(unittest.TestCase):
 
                 self.assertTrue(verify_signature(body, sig, secret))
                 self.assertFalse(verify_signature(body, "deadbeef", secret))
+                self.assertFalse(verify_signature(body, sig, None))
+                self.assertFalse(verify_signature(body, sig, ""))
+                self.assertFalse(verify_signature(body, None, secret))
 
                 req = Request(
                     f"http://{host}:{port}/webhook",

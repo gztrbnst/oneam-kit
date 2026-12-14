@@ -42,10 +42,8 @@ def _parse_int_id(value: Any, field: str) -> int:
 
 
 def verify_signature(raw_body: bytes, signature: str | None, secret: str | None) -> bool:
-    """Verify HMAC-SHA256 webhook signature (X-Vikunja-Signature / X-Signature-256)."""
-    if not secret:
-        return True
-    if not signature:
+    """Verify HMAC-SHA256 webhook signature (X-Vikunja-Signature / X-Signature-256). Fail-closed."""
+    if not secret or not signature:
         return False
     provided = signature.strip()
     if provided.lower().startswith("sha256="):
@@ -256,7 +254,7 @@ def serve_webhook(
                 return
             raw = self.rfile.read(length)
             signature = self.headers.get("X-Vikunja-Signature") or self.headers.get("X-Signature-256")
-            if not verify_signature(raw, signature, secret):
+            if secret and not verify_signature(raw, signature, secret):
                 self._send_json(401, {"ok": False, "error": "invalid webhook signature"})
                 return
             try:

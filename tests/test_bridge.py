@@ -335,6 +335,17 @@ class SessionBridgeUnitTests(unittest.TestCase):
         worker_status = self.bridge.status("worker-node", message_id=worker_msg["id"], now=5000)
         self.assertEqual(worker_status[0]["state"], "offered")
 
+    def test_offer_budget_counts_utf8_bytes(self):
+        cyrillic_body = "Проверка12"  # 8 cyrillic (16 bytes) + 2 ascii (2 bytes) = 18 bytes
+        msg = self.bridge.enqueue(sender="coord-1", recipient="dev-1", message=cyrillic_body, now=1000)
+        self.assertEqual(len(cyrillic_body), 10)
+        self.assertEqual(len(cyrillic_body.encode("utf-8")), 18)
+
+        self.assertEqual(self.bridge.offer("dev-1", budget=15, now=2000), [])
+
+        offered = self.bridge.offer("dev-1", budget=18, now=2000)
+        self.assertEqual([m["id"] for m in offered], [msg["id"]])
+
 
 class SessionBridgeCliTests(unittest.TestCase):
     def test_cli_end_to_end(self):
