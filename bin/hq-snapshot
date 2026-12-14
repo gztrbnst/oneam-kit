@@ -12,7 +12,11 @@ import subprocess
 import sys
 
 sys.dont_write_bytecode = True
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "adapters"))
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT))
+sys.path.insert(0, str(REPO_ROOT / "adapters"))
+from bridge.http_transport import RemoteSessionBridge, load_remote_config
+from bridge.store import BridgeError, SessionBridge, resolve_agent_id
 from handoff import detect_github_repo, issue_labels, issue_order, load_config, workspace_slug
 
 DEFAULT_ROOT = Path.home() / "OneAM"
@@ -87,22 +91,37 @@ def json_command(args, timeout, cwd=None, field=None):
     return data, None
 
 
-def pending_lines():
-    items, error = json_command(["oneam-bridge", "list", "--status", "pending"], 8,
-                                field="items")
-    if error:
-        yield f"- oneam-bridge: {error}"
+def pending_lines(agent_id="rig"):
+    canonical = resolve_agent_id(agent_id or "rig")
+    try:
+        remote_cfg = load_remote_config()
+        bridge = RemoteSessionBridge(remote_cfg) if remote_cfg.url else SessionBridge(db_path=None)
+        rows = bridge.status(None, recipient=canonical)
+        stops = bridge.active_stops(canonical)
+    except (BridgeError, OSError) as error:
+        yield f"- ERROR (oneam-bridge): {compact(error, 140)}"
         return
-    yield f"- Pending: {len(items)}"
-    for item in items:
+
+    active = [
+        item for item in rows
+        if item.get("state") in ("queued", "offered", "needs-review")
+    ]
+    active.sort(key=lambda item: (not bool(item.get("active_stop")), int(item.get("seq") or 0)))
+    stop_suffix = f" · active STOP: {len(stops)}" if stops else ""
+    yield f"- Pending ({compact(canonical, 40)}): {len(active)}{stop_suffix}"
+    for item in active[:20]:
         ident = compact(item.get("id"))[:8]
-        date = compact(item.get("created_at"))[:10]
-        direction = compact(item.get("direction"), 30)
-        domain = compact(item.get("domain"), 40)
-        yield f"- `{ident}` {direction} · {domain} · {date} — {compact(item.get('title'), 100)}"
-        summary = compact(item.get("summary"), 140)
-        if summary:
-            yield f"  {summary}"
+        seq = item.get("seq")
+        seq_tag = f"#{seq} " if seq is not None else ""
+        sender = compact(item.get("sender"), 30)
+        rcpt = compact(item.get("recipient"), 30)
+        kind = compact(item.get("kind"), 16)
+        state = compact(item.get("state"), 16)
+        topic = compact(item.get("topic"), 40)
+        topic_part = f" · {topic}" if topic else ""
+        stop_tag = " [STOP]" if item.get("active_stop") else ""
+        summary = compact(item.get("summary"), 110) or "(без темы)"
+        yield f"- `{seq_tag}{ident}` {sender}->{rcpt} · {kind}/{state}{topic_part}{stop_tag} — {summary}"
 
 
 def git_status(path):
@@ -241,15 +260,15 @@ def bounded_output(lines, budget):
     return b"".join(chunks)
 
 
-def snapshot(root, scope, projects, contours, limit, no_gh):
+def snapshot(root, scope, projects, contours, limit, no_gh, agent_id="rig"):
     utc = datetime.now(timezone.utc)
     local = utc.astimezone()
     yield "# OneAM HQ snapshot"
     yield f"- UTC {utc.isoformat(timespec='seconds')} · local {local.isoformat(timespec='seconds')}"
     yield f"- Root: {compact(root, 240)} · scope: {compact(scope)}"
     yield ""
-    yield "## OneAM-Bridge pending"
-    yield from pending_lines()
+    yield "## OneAM Bridge pending"
+    yield from pending_lines(agent_id=agent_id)
     yield ""
     yield "## Projects"
     yield from project_lines(projects, no_gh, root)
@@ -283,7 +302,9 @@ def main():
         contours = []
     scope = config.get("default_scope")
     scope = args.scope or (scope if valid_scope(scope) else DEFAULT_SCOPE)
-    lines = snapshot(root, scope, projects, contours, args.log_lines, args.no_gh)
+    agent_id = config.get("agent_id")
+    agent_id = agent_id.strip() if isinstance(agent_id, str) and agent_id.strip() else "rig"
+    lines = snapshot(root, scope, projects, contours, args.log_lines, args.no_gh, agent_id=agent_id)
     sys.stdout.buffer.write(bounded_output(lines, args.max_bytes))
 
 

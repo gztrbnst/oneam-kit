@@ -689,6 +689,51 @@ class SanitizedGdriveMirrorTests(unittest.TestCase):
             self.assertTrue(acked["ok"])
             self.assertEqual(acked["state"], "delivered-to-context")
 
+    def test_mcp_fleet_roster_alias_and_unknown_recipient_warning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "vault"
+            (root / "personal/handoffs").mkdir(parents=True)
+            (root / "personal/wiki/ecosystem").mkdir(parents=True)
+            (root / "personal/handoffs/oneam.md").write_text("# Handoff: oneam\nOK\n", encoding="utf-8")
+            (root / "personal/wiki/ecosystem/fleet-roster.md").write_text(
+                f"# Ростер флота\n| rig | штаб | secret {_FAKE_GH_TOKEN} |\n",
+                encoding="utf-8",
+            )
+            ctx = McpVaultContext.from_environment(
+                home=Path(tmp),
+                vault_root=root,
+                bridge_db=Path(tmp) / "bridge.sqlite",
+            )
+
+            ctx_res = call_mcp_tool("oneam_get_context", {"project": "oneam", "include_tasks": False}, ctx)
+            self.assertIn("fleet_roster", ctx_res)
+            self.assertIn("Ростер флота", ctx_res["fleet_roster"])
+            self.assertNotIn(_FAKE_GH_TOKEN, ctx_res["fleet_roster"])
+
+            no_roster = call_mcp_tool(
+                "oneam_get_context",
+                {"project": "oneam", "include_tasks": False, "include_roster": False},
+                ctx,
+            )
+            self.assertNotIn("fleet_roster", no_roster)
+
+            alias_sent = call_mcp_tool(
+                "oneam_bridge_send",
+                {"to": "agy", "sender": "gemini", "message": "Через алиас"},
+                ctx,
+            )
+            self.assertEqual(alias_sent["recipient"], "rig")
+            self.assertEqual(alias_sent["alias_resolved_from"], "agy")
+            self.assertNotIn("recipient_warning", alias_sent)
+
+            unknown_sent = call_mcp_tool(
+                "oneam_bridge_send",
+                {"to": "unknown-bot", "sender": "gemini", "message": "Неизвестному"},
+                ctx,
+            )
+            self.assertEqual(unknown_sent["recipient"], "unknown-bot")
+            self.assertIn("recipient_warning", unknown_sent)
+
 
 if __name__ == "__main__":
     unittest.main()

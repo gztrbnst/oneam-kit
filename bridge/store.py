@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 import sqlite3
 import time
-from typing import Any, Iterator
+from typing import Any, Iterator, Mapping
 import uuid
 
 MAX_MESSAGE_LENGTH = 12000
@@ -23,6 +23,31 @@ DEFAULT_SESSION_TTL_SEC = 3600
 
 VALID_KINDS = ("task", "status", "stop", "constraint", "authorization")
 VALID_HARNESSES = ("codex", "agy", "opencode", "hermes", "claude", "script", "other")
+
+DEFAULT_AGENT_ALIASES: dict[str, str] = {
+    "agy": "rig",
+}
+DEFAULT_KNOWN_AGENTS: frozenset[str] = frozenset(
+    {"hub-node", "worker-node", "rig", "hermes", "gemini", "chatgpt-web", "web-chat"}
+)
+
+
+def resolve_agent_id(agent_id: str, aliases: Mapping[str, str] | None = None) -> str:
+    """Resolve known alias (e.g. 'agy' -> 'rig') to its canonical agent_id."""
+    cleaned = (agent_id or "").strip()
+    mapping = DEFAULT_AGENT_ALIASES if aliases is None else aliases
+    return mapping.get(cleaned, cleaned)
+
+
+def expand_agent_aliases(agent_id: str, aliases: Mapping[str, str] | None = None) -> tuple[str, ...]:
+    """Return canonical agent_id plus all aliases mapping to it (for querying legacy rows)."""
+    canonical = resolve_agent_id(agent_id, aliases=aliases)
+    mapping = DEFAULT_AGENT_ALIASES if aliases is None else aliases
+    names = [canonical]
+    for alias, target in mapping.items():
+        if target == canonical and alias not in names:
+            names.append(alias)
+    return tuple(names)
 
 _IDENT_RE = re.compile(r"^[a-zA-Z0-9_.:-]{1,100}$")
 _ISO_TZ_RE = re.compile(
@@ -347,13 +372,16 @@ class SessionBridge:
     ) -> dict[str, Any]:
         if not _IDENT_RE.fullmatch(sender or "") or not _IDENT_RE.fullmatch(recipient or ""):
             raise BridgeError("требуются корректные идентификаторы sender и recipient")
+        recipient = resolve_agent_id(recipient)
         if not isinstance(message, str) or not message.strip() or len(message) > MAX_MESSAGE_LENGTH:
             raise BridgeError(f"текст сообщения должен содержать от 1 до {MAX_MESSAGE_LENGTH} символов")
         if kind not in VALID_KINDS:
             raise BridgeError(f"неизвестный kind={kind!r}; допустимы {VALID_KINDS}")
         if topic is not None and (not isinstance(topic, str) or not topic.strip() or len(topic) > 180):
             raise BridgeError("некорректный topic (1..180 символов)")
-        if (topic is None) != (revision is None):
+        if topic is not None and revision is None:
+            revision = 1
+        elif topic is None and revision is not None:
             raise BridgeError("topic и revision должны передаваться вместе")
         if revision is not None and (not isinstance(revision, int) or isinstance(revision, bool) or revision < 1):
             raise BridgeError("revision должен быть положительным целым")
@@ -503,21 +531,25 @@ class SessionBridge:
             raise BridgeError(f"limit должен быть целым числом от 1 до {MAX_OFFER_LIMIT}")
         ts = _now_ms(now)
         remaining = int(budget)
+        recipients = expand_agent_aliases(recipient)
+        rcpt_placeholders = ",".join("?" for _ in recipients)
 
         with self._transaction() as conn:
             self._expire(conn, ts)
             conn.execute(
-                "UPDATE messages SET state='queued', offered=NULL "
-                "WHERE recipient=? AND (? IS NULL OR sender=?) AND state='offered' AND offered < ? "
-                "AND superseded_by IS NULL AND cancelled IS NULL",
-                (recipient, sender, sender, ts - OFFER_RETRY_MS),
+                f"UPDATE messages SET state='queued', offered=NULL "
+                f"WHERE recipient IN ({rcpt_placeholders}) AND (? IS NULL OR sender=?) "
+                f"AND state='offered' AND offered < ? "
+                f"AND superseded_by IS NULL AND cancelled IS NULL",
+                (*recipients, sender, sender, ts - OFFER_RETRY_MS),
             )
             self._expire(conn, ts)
             rows = conn.execute(
-                "SELECT * FROM messages WHERE recipient=? AND (? IS NULL OR sender=?) "
-                "AND state IN ('queued', 'needs-review') "
-                "ORDER BY priority DESC, seq ASC",
-                (recipient, sender, sender),
+                f"SELECT * FROM messages WHERE recipient IN ({rcpt_placeholders}) "
+                f"AND (? IS NULL OR sender=?) "
+                f"AND state IN ('queued', 'needs-review') "
+                f"ORDER BY priority DESC, seq ASC",
+                (*recipients, sender, sender),
             ).fetchall()
 
             offered: list[dict[str, Any]] = []
@@ -562,10 +594,13 @@ class SessionBridge:
         ev_payload.setdefault("observedAt", ts)
         ev_payload.setdefault("marker", f"BRIDGE-CONTEXT:{message_id}")
 
+        recipients = expand_agent_aliases(recipient)
+        rcpt_placeholders = ",".join("?" for _ in recipients)
+
         with self._transaction() as conn:
             row = conn.execute(
-                "SELECT * FROM messages WHERE id=? AND recipient=?",
-                (message_id, recipient),
+                f"SELECT * FROM messages WHERE id=? AND recipient IN ({rcpt_placeholders})",
+                (message_id, *recipients),
             ).fetchone()
             if row is None:
                 raise BridgeError("сообщение не найдено для указанного получателя")
@@ -576,9 +611,9 @@ class SessionBridge:
             if row["state"] != "offered":
                 raise BridgeError(f"подтвердить можно только offered-сообщение (сейчас state={row['state']})")
             conn.execute(
-                "UPDATE messages SET state='delivered-to-context', delivered=?, body=NULL, evidence=? "
-                "WHERE id=? AND recipient=? AND state='offered'",
-                (ts, json.dumps(ev_payload, ensure_ascii=False), message_id, recipient),
+                f"UPDATE messages SET state='delivered-to-context', delivered=?, body=NULL, evidence=? "
+                f"WHERE id=? AND recipient IN ({rcpt_placeholders}) AND state='offered'",
+                (ts, json.dumps(ev_payload, ensure_ascii=False), message_id, *recipients),
             )
             updated = conn.execute("SELECT * FROM messages WHERE id=?", (message_id,)).fetchone()
         meta = _row_metadata(updated)
@@ -602,14 +637,26 @@ class SessionBridge:
             raise BridgeError("требуется явная причина отмены (1..500 символов)")
         ts = _now_ms(now)
         with self._transaction() as conn:
-            rows = conn.execute(
-                "SELECT id FROM messages "
-                "WHERE sender=? AND (? IS NULL OR recipient=?) "
-                "AND state IN ('queued', 'needs-review', 'offered') "
-                "AND cancelled IS NULL "
-                "ORDER BY seq ASC",
-                (sender, recipient, recipient),
-            ).fetchall()
+            if recipient is None:
+                rows = conn.execute(
+                    "SELECT id FROM messages "
+                    "WHERE sender=? "
+                    "AND state IN ('queued', 'needs-review', 'offered') "
+                    "AND cancelled IS NULL "
+                    "ORDER BY seq ASC",
+                    (sender,),
+                ).fetchall()
+            else:
+                recipients = expand_agent_aliases(recipient)
+                rp = ",".join("?" for _ in recipients)
+                rows = conn.execute(
+                    f"SELECT id FROM messages "
+                    f"WHERE sender=? AND recipient IN ({rp}) "
+                    f"AND state IN ('queued', 'needs-review', 'offered') "
+                    f"AND cancelled IS NULL "
+                    f"ORDER BY seq ASC",
+                    (sender, *recipients),
+                ).fetchall()
             ids = [row["id"] for row in rows]
             if ids:
                 placeholders = ",".join("?" for _ in ids)
@@ -629,24 +676,43 @@ class SessionBridge:
 
     def status(
         self,
-        actor: str,
+        actor: str | None = None,
         *,
         recipient: str | None = None,
         message_id: str | None = None,
         now: int | None = None,
     ) -> list[dict[str, Any]]:
-        if not _IDENT_RE.fullmatch(actor or ""):
+        if actor is not None and not _IDENT_RE.fullmatch(actor or ""):
             raise BridgeError("требуется корректный actor")
+        if recipient is not None and not _IDENT_RE.fullmatch(recipient or ""):
+            raise BridgeError("некорректный recipient")
+        if not actor and not recipient:
+            raise BridgeError("укажите actor или recipient")
         ts = _now_ms(now)
+
+        clauses: list[str] = []
+        params: list[Any] = []
+        if actor:
+            actor_names = expand_agent_aliases(actor)
+            ap = ",".join("?" for _ in actor_names)
+            clauses.append(f"(sender IN ({ap}) OR recipient IN ({ap}))")
+            params.extend(actor_names)
+            params.extend(actor_names)
+        if recipient:
+            rcpt_names = expand_agent_aliases(recipient)
+            rp = ",".join("?" for _ in rcpt_names)
+            clauses.append(f"recipient IN ({rp})")
+            params.extend(rcpt_names)
+        if message_id is not None:
+            clauses.append("id=?")
+            params.append(message_id)
+        where_sql = " AND ".join(clauses)
+
         with self._transaction() as conn:
             self._expire(conn, ts)
             rows = conn.execute(
-                "SELECT * FROM messages "
-                "WHERE (sender=? OR recipient=?) "
-                "AND (? IS NULL OR recipient=?) "
-                "AND (? IS NULL OR id=?) "
-                "ORDER BY seq DESC LIMIT 200",
-                (actor, actor, recipient, recipient, message_id, message_id),
+                f"SELECT * FROM messages WHERE {where_sql} ORDER BY seq DESC LIMIT 200",
+                tuple(params),
             ).fetchall()
             wakes_cache: dict[str, dict[str, Any]] = {}
             results: list[dict[str, Any]] = []
@@ -737,14 +803,26 @@ class SessionBridge:
             raise BridgeError("требуется явная причина отмены (1..500 символов)")
         ts = _now_ms(now)
         with self._transaction() as conn:
-            rows = conn.execute(
-                "SELECT id FROM messages "
-                "WHERE sender=? AND (? IS NULL OR recipient=?) "
-                "AND state IN ('queued', 'needs-review', 'offered') "
-                "AND cancelled IS NULL "
-                "ORDER BY seq ASC",
-                (sender, recipient, recipient),
-            ).fetchall()
+            if recipient is None:
+                rows = conn.execute(
+                    "SELECT id FROM messages "
+                    "WHERE sender=? "
+                    "AND state IN ('queued', 'needs-review', 'offered') "
+                    "AND cancelled IS NULL "
+                    "ORDER BY seq ASC",
+                    (sender,),
+                ).fetchall()
+            else:
+                recipients = expand_agent_aliases(recipient)
+                rp = ",".join("?" for _ in recipients)
+                rows = conn.execute(
+                    f"SELECT id FROM messages "
+                    f"WHERE sender=? AND recipient IN ({rp}) "
+                    f"AND state IN ('queued', 'needs-review', 'offered') "
+                    f"AND cancelled IS NULL "
+                    f"ORDER BY seq ASC",
+                    (sender, *recipients),
+                ).fetchall()
             ids = [row["id"] for row in rows]
             if ids:
                 placeholders = ",".join("?" for _ in ids)
@@ -765,11 +843,13 @@ class SessionBridge:
     def active_stops(self, recipient: str) -> list[dict[str, Any]]:
         if not _IDENT_RE.fullmatch(recipient or ""):
             raise BridgeError("некорректный recipient")
+        recipients = expand_agent_aliases(recipient)
+        placeholders = ",".join("?" for _ in recipients)
         with self._transaction() as conn:
             rows = conn.execute(
-                "SELECT id, sender, topic, revision, summary, created FROM messages "
-                "WHERE recipient=? AND active_stop=1 ORDER BY seq ASC",
-                (recipient,),
+                f"SELECT id, sender, topic, revision, summary, created FROM messages "
+                f"WHERE recipient IN ({placeholders}) AND active_stop=1 ORDER BY seq ASC",
+                recipients,
             ).fetchall()
         return [dict(row) for row in rows]
 
@@ -785,8 +865,10 @@ class SessionBridge:
         for item in recipients:
             if isinstance(item, str):
                 candidate = item.strip()
-                if candidate and _IDENT_RE.fullmatch(candidate) and candidate not in cleaned:
-                    cleaned.append(candidate)
+                if candidate and _IDENT_RE.fullmatch(candidate):
+                    for expanded in expand_agent_aliases(candidate):
+                        if expanded not in cleaned:
+                            cleaned.append(expanded)
         if not cleaned:
             return [], False
         if not isinstance(limit, int) or limit <= 0:

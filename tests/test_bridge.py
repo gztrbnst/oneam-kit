@@ -540,5 +540,57 @@ class SessionBridgeHttpTests(unittest.TestCase):
                     os.environ[k] = v
 
 
+    def test_alias_rig_agy_default_revision_and_status_to_only(self):
+        local = SessionBridge(db_path=self.db_path)
+        client = RemoteSessionBridge(url=self.url, token=self.token)
+
+        # topic without revision defaults to revision=1
+        rec = local.enqueue(sender="gemini", recipient="agy", message="Привет на алиас", topic="alias-topic")
+        self.assertEqual(rec["recipient"], "rig")
+        self.assertEqual(rec["revision"], 1)
+
+        # Insert legacy row with raw recipient='agy' directly into SQLite to verify backward compat
+        import sqlite3
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "INSERT INTO messages(id, sender, recipient, kind, priority, created, state, body, summary, digest, idem, active_stop) "
+                "VALUES ('legacy-agy-1', 'worker-node', 'agy', 'task', 0, 1000, 'queued', 'Старое письмо', 'Legacy', 'd1', 'idem-legacy', 0)"
+            )
+
+        # status(None, recipient='rig') works locally and over HTTP, returning both rig and legacy agy rows
+        local_rows = local.status(None, recipient="rig")
+        self.assertEqual({r["id"] for r in local_rows}, {rec["id"], "legacy-agy-1"})
+        http_rows = client.status(None, recipient="rig")
+        self.assertEqual({r["id"] for r in http_rows}, {rec["id"], "legacy-agy-1"})
+
+        # CLI: send --topic without --revision and status --to without --actor
+        clean_env = {k: v for k, v in os.environ.items() if k not in ("ONEAM_SESSION_ID", "CODEX_THREAD_ID", "ONEAM_BRIDGE_URL", "ONEAM_BRIDGE_TOKEN")}
+        send_res = subprocess.run(
+            [sys.executable, str(REPO / "bin/oneam"), "bridge", "send", "--db", str(self.db_path),
+             "--from", "gemini", "--to", "agy", "--topic", "cli-default-rev", "--message", "Проверка", "--json"],
+            capture_output=True, text=True, env=clean_env, check=False,
+        )
+        self.assertEqual(send_res.returncode, 0, send_res.stderr)
+        send_payload = json.loads(send_res.stdout)
+        self.assertEqual(send_payload["recipient"], "rig")
+        self.assertEqual(send_payload["revision"], 1)
+
+        st_res = subprocess.run(
+            [sys.executable, str(REPO / "bin/oneam"), "bridge", "status", "--db", str(self.db_path),
+             "--to", "rig", "--json"],
+            capture_output=True, text=True, env=clean_env, check=False,
+        )
+        self.assertEqual(st_res.returncode, 0, st_res.stderr)
+        st_ids = {m["id"] for m in json.loads(st_res.stdout)["messages"]}
+        self.assertIn("legacy-agy-1", st_ids)
+        self.assertIn(send_payload["id"], st_ids)
+
+        # offer("rig") and acknowledge("rig", "legacy-agy-1") handle legacy agy row seamlessly
+        offered = local.offer("rig")
+        self.assertIn("legacy-agy-1", {m["id"] for m in offered})
+        acked = local.acknowledge("rig", "legacy-agy-1")
+        self.assertEqual(acked["state"], "delivered-to-context")
+
+
 if __name__ == "__main__":
     unittest.main()

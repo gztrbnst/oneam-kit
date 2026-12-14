@@ -154,7 +154,13 @@ def cmd_stops(args: argparse.Namespace) -> int:
 def cmd_status(args: argparse.Namespace) -> int:
     try:
         bridge = _open_bridge(args)
-        actor = _resolve_actor(args.actor)
+        env_actor = os.environ.get("ONEAM_SESSION_ID") or os.environ.get("CODEX_THREAD_ID")
+        if args.actor or env_actor:
+            actor: str | None = _resolve_actor(args.actor)
+        elif args.to:
+            actor = None
+        else:
+            raise BridgeError("укажите --from/--actor, --to или задайте ONEAM_SESSION_ID")
         rows = bridge.status(actor, recipient=args.to, message_id=args.id)
     except (BridgeError, OSError) as err:
         return _fail(err, as_json=args.json)
@@ -305,8 +311,8 @@ def register_bridge_subparser(subparsers: argparse._SubParsersAction) -> None:
     snd.add_argument("--message", required=True, help="текст сообщения (1..12000 симв.)")
     snd.add_argument("--summary", default="", help="краткая тема (до 180 симв.)")
     snd.add_argument("--kind", choices=VALID_KINDS, default="task")
-    snd.add_argument("--topic", help="явный ключ темы для ревизий")
-    snd.add_argument("--revision", type=int, help="положительный номер ревизии")
+    snd.add_argument("--topic", help="явный ключ темы для ревизий (по умолчанию --revision 1)")
+    snd.add_argument("--revision", type=int, help="положительный номер ревизии (при --topic по умолчанию 1)")
     snd.add_argument("--supersedes", help="ID собственной более ранней ревизии")
     snd.add_argument("--expires-at", help="ISO-8601 с timezone (только для task/status)")
     snd.add_argument("--idempotency-key", help="ключ идемпотентности")

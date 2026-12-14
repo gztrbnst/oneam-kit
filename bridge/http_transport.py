@@ -348,7 +348,7 @@ class RemoteSessionBridge:
 
     def status(
         self,
-        actor: str,
+        actor: str | None = None,
         *,
         recipient: str | None = None,
         message_id: str | None = None,
@@ -486,7 +486,7 @@ def serve_bridge(
                     self._send_json(200, {"stops": bridge.active_stops(recipient)})
                     return
                 if route == "/v1/messages/status":
-                    actor = qs.get("actor", [""])[0]
+                    actor = qs.get("actor", [None])[0]
                     recipient = qs.get("recipient", [None])[0]
                     msg_id = qs.get("id", [None])[0]
                     rows = bridge.status(actor, recipient=recipient, message_id=msg_id)

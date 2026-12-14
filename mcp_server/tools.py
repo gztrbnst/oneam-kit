@@ -14,7 +14,12 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT / "adapters") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "adapters"))
 
-from bridge.store import BridgeError, SessionBridge  # noqa: E402
+from bridge.store import (  # noqa: E402
+    DEFAULT_KNOWN_AGENTS,
+    BridgeError,
+    SessionBridge,
+    resolve_agent_id,
+)
 from handoff import config_root, load_config as load_oneam_config  # noqa: E402
 from handoff_auto.adapters.push import (  # noqa: E402
     default_inbox_dir,
@@ -166,6 +171,7 @@ def tool_get_context(ctx: McpVaultContext, args: Mapping[str, Any]) -> dict[str,
         raise McpToolError("invalid-project", str(exc)) from exc
 
     include_tasks = bool(args.get("include_tasks", True))
+    include_roster = bool(args.get("include_roster", True))
 
     handoffs_dir = (ctx.personal_dir / "handoffs").resolve()
     handoff_path = (handoffs_dir / f"{slug}.md").resolve()
@@ -182,6 +188,13 @@ def tool_get_context(ctx: McpVaultContext, args: Mapping[str, Any]) -> dict[str,
         raw_index = redact_text(index_path.read_text(encoding="utf-8", errors="replace"))
         index_text = raw_index[:MAX_INDEX_CHARS]
 
+    roster_text: str | None = None
+    if include_roster:
+        roster_path = (ctx.personal_dir / "wiki/ecosystem/fleet-roster.md").resolve()
+        if _is_within(roster_path, ctx.personal_dir) and roster_path.is_file():
+            raw_roster = redact_text(roster_path.read_text(encoding="utf-8", errors="replace"))
+            roster_text = raw_roster[:MAX_INDEX_CHARS]
+
     tasks: list[dict[str, Any]] = []
     tasks_warning: str | None = None
     if include_tasks:
@@ -196,6 +209,8 @@ def tool_get_context(ctx: McpVaultContext, args: Mapping[str, Any]) -> dict[str,
         "index": index_text or "",
         "open_tasks": tasks,
     }
+    if roster_text:
+        payload["fleet_roster"] = roster_text
     if tasks_warning:
         payload["tasks_warning"] = tasks_warning
     return payload
@@ -444,9 +459,10 @@ def _format_structured_handoff(args: Mapping[str, Any]) -> tuple[str, str | None
 
 
 def tool_bridge_send(ctx: McpVaultContext, args: Mapping[str, Any]) -> dict[str, Any]:
-    recipient = str(args.get("to") or "").strip()
-    if not recipient:
+    raw_recipient = str(args.get("to") or "").strip()
+    if not raw_recipient:
         raise McpToolError("invalid-recipient", "to не может быть пустым")
+    recipient = resolve_agent_id(raw_recipient)
 
     safe_message, safe_summary = _format_structured_handoff(args)
     if not safe_message:
@@ -477,7 +493,7 @@ def tool_bridge_send(ctx: McpVaultContext, args: Mapping[str, Any]) -> dict[str,
     except BridgeError as exc:
         raise McpToolError("bridge-error", str(exc)) from exc
 
-    return {
+    response: dict[str, Any] = {
         "ok": True,
         "seq": sent.get("seq"),
         "id": sent.get("id"),
@@ -489,6 +505,14 @@ def tool_bridge_send(ctx: McpVaultContext, args: Mapping[str, Any]) -> dict[str,
         "state": sent.get("state"),
         "summary": sent.get("summary"),
     }
+    if raw_recipient != recipient:
+        response["alias_resolved_from"] = raw_recipient
+    if recipient not in DEFAULT_KNOWN_AGENTS:
+        response["recipient_warning"] = (
+            f"получатель '{recipient}' отсутствует в каноническом ростере "
+            f"({', '.join(sorted(DEFAULT_KNOWN_AGENTS))}); проверь fleet_roster в oneam_get_context"
+        )
+    return response
 
 
 def tool_bridge_inbox(ctx: McpVaultContext, args: Mapping[str, Any]) -> dict[str, Any]:
@@ -626,7 +650,11 @@ def tool_bridge_verify(ctx: McpVaultContext, args: Mapping[str, Any]) -> dict[st
         evidence["notes"] = notes[:300]
 
     acked_flag = False
-    if ack_original and original is not None and original.get("recipient") == recipient:
+    if (
+        ack_original
+        and original is not None
+        and resolve_agent_id(str(original.get("recipient") or "")) == resolve_agent_id(recipient)
+    ):
         orig_state = original.get("state")
         if orig_state == "offered":
             try:
@@ -686,12 +714,13 @@ def tool_bridge_verify(ctx: McpVaultContext, args: Mapping[str, Any]) -> dict[st
 MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "oneam_get_context",
-        "description": "Загрузить свежий handoff проекта, карту вики personal/index.md и открытые задачи Kanban (только personal, PII/секреты замаскированы).",
+        "description": "Загрузить свежий handoff проекта, карту вики personal/index.md, ростер флота (personal/wiki/ecosystem/fleet-roster.md) и открытые задачи Kanban (только personal, PII/секреты замаскированы).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "project": {"type": "string", "description": "Slug проекта (например, oneam)"},
                 "include_tasks": {"type": "boolean", "default": True, "description": "Включить открытые задачи Kanban"},
+                "include_roster": {"type": "boolean", "default": True, "description": "Включить ростер флота (personal/wiki/ecosystem/fleet-roster.md), если он есть"},
             },
             "required": ["project"],
         },
@@ -761,11 +790,11 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "oneam_bridge_send",
-        "description": "Отправить задачу, статус или структурированный handoff агенту в OneAM session-bridge (например, hub-node, worker-node, agy, gemini). PII и секреты автоматически маскируются.",
+        "description": "Отправить задачу, статус или структурированный handoff агенту в OneAM session-bridge (например, hub-node, worker-node, rig — алиас agy маршрутизируется в rig, hermes, gemini, chatgpt-web). Полные правила маршрутизации — в fleet_roster из oneam_get_context. PII и секреты автоматически маскируются.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "to": {"type": "string", "description": "ID получателя (например, hub-node, worker-node, agy)"},
+                "to": {"type": "string", "description": "Канонический ID получателя (например, hub-node, worker-node, rig, hermes, gemini, chatgpt-web; алиас agy -> rig)"},
                 "message": {"type": "string", "description": "Текст сообщения (опционален, если переданы структурированные поля handoff)"},
                 "title": {"type": "string", "description": "Заголовок структурированного handoff"},
                 "summary": {"type": "string", "description": "Краткая тема (до 180 симв.)"},

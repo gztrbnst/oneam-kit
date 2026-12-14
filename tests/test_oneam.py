@@ -903,6 +903,19 @@ class SnapshotTests(IsolatedHome):
         self.assertTrue(output.endswith("... [truncated to 80 bytes]"))
         self.assertEqual(self.snapshot("--max-bytes", "0", "--no-gh"), "")
 
+    def test_oneam_bridge_pending_shows_rig_and_alias(self):
+        from bridge.store import SessionBridge
+        self.config(root="~/OneAM", agent_id="rig")
+        db_path = self.home / ".local/share/oneam/bridge/session-bridge.sqlite"
+        bridge = SessionBridge(db_path=db_path)
+        bridge.enqueue(sender="gemini", recipient="agy", message="Проверка моста", summary="Анализ #19", topic="t1")
+        output = self.snapshot("--no-gh", "--log-lines", "0")
+        self.assertIn("## OneAM Bridge pending", output)
+        self.assertNotIn("## OneAM-Bridge pending", output)
+        self.assertIn("- Pending (rig): 1", output)
+        self.assertIn("gemini->rig", output)
+        self.assertIn("Анализ #19", output)
+
 
 class SyncLabelsTests(IsolatedHome):
     def test_dry_run_lists_all_labels_for_each_repo(self):
