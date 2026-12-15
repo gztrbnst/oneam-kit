@@ -3,7 +3,7 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "python3 ./hooks/session_handoff.py",
+        "command": "python3 ./hooks/session_handoff.py || python ./hooks/session_handoff.py || py -3 ./hooks/session_handoff.py",
         "timeout": 8
       }
     ]

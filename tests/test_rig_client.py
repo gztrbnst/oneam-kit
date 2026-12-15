@@ -244,6 +244,8 @@ class RigClientCliTests(unittest.TestCase):
                 [sys.executable, str(REPO / "bin/oneam"), "rig", "health", "--base-url", base_url, "--json"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(health_proc.returncode, 0, health_proc.stderr)
@@ -278,6 +280,8 @@ class RigClientCliTests(unittest.TestCase):
                     ],
                     capture_output=True,
                     text=True,
+                encoding="utf-8",
+                errors="replace",
                     check=False,
                 )
                 self.assertEqual(ask_proc.returncode, 0, ask_proc.stderr)

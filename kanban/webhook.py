@@ -206,10 +206,13 @@ def handle_webhook_event(
     }
 
 
+DEFAULT_WEBHOOK_PORT = 8768
+
+
 def serve_webhook(
     *,
     host: str = "127.0.0.1",
-    port: int = 8765,
+    port: int = DEFAULT_WEBHOOK_PORT,
     db_path: Path | None = None,
     default_recipient: str = "coordinator",
     secret: str | None = None,

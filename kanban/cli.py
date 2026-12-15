@@ -14,7 +14,7 @@ from .config import VALID_WEBHOOK_FILTER_MODES, KanbanError, load_config
 from .pii import check_pii
 from .provider import format_report_markdown
 from .vikunja import create_provider
-from .webhook import handle_webhook_event, serve_webhook, verify_signature
+from .webhook import DEFAULT_WEBHOOK_PORT, handle_webhook_event, serve_webhook, verify_signature
 
 
 def _emit(data: Any, *, as_json: bool, text: str | None = None) -> None:
@@ -550,7 +550,7 @@ def register_kanban_subparser(commands: argparse._SubParsersAction) -> None:
 
     p_ws = sub.add_parser("webhook-serve", help="запустить локальный HTTP-приёмник вебхуков Vikunja")
     p_ws.add_argument("--host", default="127.0.0.1")
-    p_ws.add_argument("--port", type=int, default=8765)
+    p_ws.add_argument("--port", type=int, default=DEFAULT_WEBHOOK_PORT, help=f"порт (по умолчанию {DEFAULT_WEBHOOK_PORT})")
     p_ws.add_argument("--recipient", default="coordinator")
     p_ws.add_argument("--db", help="путь к SQLite-базе session-bridge")
     p_ws.add_argument("--secret", help="секрет HMAC (перекрывает ONEAM_KANBAN_WEBHOOK_SECRET)")

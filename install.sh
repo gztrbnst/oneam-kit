@@ -195,7 +195,9 @@ def install_antigravity(repo, home, selected):
     install_link(adapter / "hooks/session_handoff.py", plugin / "hooks/session_handoff.py")
 
     install_skills(repo, plugin / "skills", selected, backup_root=plugin / ".backup/skills")
-    print("OneAM v0.2.0: Antigravity")
+    version_file = repo / "VERSION"
+    version = version_file.read_text(encoding="utf-8").strip() if version_file.is_file() else "0.2.0"
+    print(f"OneAM v{version}: Antigravity")
 
 
 def main():
@@ -207,7 +209,7 @@ def main():
     modules.add_argument("--hq", dest="modules", action="store_const", const=("hq",))
     modules.add_argument("--all", dest="modules", action="store_const", const=MODULES)
     parser.set_defaults(modules=("memory",))
-    parser.add_argument("--target", choices=("antigravity", "claude", "codex", "hermes", "opencode"),
+    parser.add_argument("--target", choices=("antigravity", "claude", "codex", "hermes", "opencode", "1c-naparnik"),
                         default="antigravity")
     parser.add_argument("--hermes-profile", metavar="NAME", help="профиль для --target hermes")
     parser.add_argument("--init-vault", metavar="PATH", type=Path)
@@ -253,8 +255,16 @@ def main():
         adapter = repo / "adapters/opencode"
         print(adapter / "README.md")
         print(adapter / "AGENTS.snippet.md")
+    else:
+        adapter = repo / "adapters/1c-naparnik"
+        print(adapter / "instructions.md")
+        print(adapter / "README.md")
+        for module in args.modules:
+            for skill in module_skills(repo, module):
+                print(skill)
 
-    install_bins(repo, home, args.modules)
+    if args.target in ("antigravity", "claude", "codex", "hermes", "opencode"):
+        install_bins(repo, home, args.modules)
 
     if args.rails:
         install_rails(repo, home)

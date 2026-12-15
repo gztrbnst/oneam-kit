@@ -19,6 +19,7 @@ from handoff_auto.adapters import AntigravityAdapter, CodexAdapter, register_ada
 from handoff_auto.adapters.antigravity import parse_workspace_uris
 from handoff_auto.core import (
     IncompleteHandoffError,
+    fit_handoff_to_budget,
     make_rig_generator,
     read_pending_archive,
     run_auto_handoff,
@@ -518,7 +519,7 @@ class HandoffAutoTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
             _write_oneam_env(home)
-            env = {**os.environ, "HOME": str(home)}
+            env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home)}
             env.pop("ANTIGRAVITY_LS_ADDRESS", None)
             env.pop("ANTIGRAVITY_CSRF_TOKEN", None)
 
@@ -527,6 +528,8 @@ class HandoffAutoTests(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(res_adapters.returncode, 0, res_adapters.stderr)
@@ -540,6 +543,8 @@ class HandoffAutoTests(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(res_auto.returncode, 0, res_auto.stderr)
@@ -942,6 +947,75 @@ class HandoffAutoTests(unittest.TestCase):
             self.assertEqual(len(report_len.errors), 1)
             self.assertIn("length_truncated", report_len.errors[0]["error"])
             self.assertEqual(handoff_path.read_text(encoding="utf-8"), original_handoff)
+
+    def test_fit_handoff_preserves_next_step_and_prompt_pruning(self) -> None:
+        # Realistic oversized handoff where middle sections bloat past max_bytes
+        bloated = (
+            "# Handoff: demo\n\n"
+            "## Дата/ветка\n- 2026-12-15, main\n\n"
+            "## Состояние сейчас\n"
+            + "\n".join(f"- Пункт состояния {i}: подробное описание с `code_{i}` и контекстом." for i in range(1, 25))
+            + "\n\n## Принятые решения\n"
+            + "\n".join(f"- Решение {i}: выбрали вариант А вместо Б из-за совместимости." for i in range(1, 15))
+            + "\n\n## В работе\n- Задача в процессе\n\n"
+            "## Ограничения/нельзя\n- Не затирать рабочий handoff\n\n"
+            "## Следующий шаг\n"
+            "- 1. Запустить тесты на Windows\n"
+            "- 2. Собрать релиз v0.2.0\n"
+        )
+        self.assertGreater(len(bloated.encode("utf-8")), 1500)
+
+        fitted = fit_handoff_to_budget(bloated, 1500)
+        self.assertLessEqual(len((fitted + "\n").encode("utf-8")), 1500)
+        self.assertEqual(validate_handoff_completeness(fitted), [])
+        self.assertIn("## Следующий шаг", fitted)
+        self.assertIn("- 1. Запустить тесты на Windows", fitted)
+        self.assertIn("- 2. Собрать релиз v0.2.0", fitted)
+        self.assertIn("archive/handoffs/", fitted)
+
+        # Impossible byte limit must fail-closed with IncompleteHandoffError
+        with self.assertRaises(IncompleteHandoffError):
+            fit_handoff_to_budget(bloated, 80)
+
+        # System prompt in make_rig_generator must instruct pruning and archive/log references
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            _write_oneam_env(home)
+            captured_prompts: list[str] = []
+
+            class _FakeResp:
+                def __init__(self, content: str) -> None:
+                    self._raw = json.dumps({
+                        "choices": [{"finish_reason": "stop", "message": {"content": content}}]
+                    }, ensure_ascii=False).encode("utf-8")
+                    self.status = 200
+
+                def read(self) -> bytes:
+                    return self._raw
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return False
+
+            def capture_opener(req, timeout):
+                payload = json.loads(req.data.decode("utf-8"))
+                captured_prompts.append(payload["messages"][0]["content"])
+                return _FakeResp(fitted)
+
+            gen = make_rig_generator(
+                home=home,
+                rig_url="http://127.0.0.1:8080/v1",
+                rig_model="local",
+                opener=capture_opener,
+            )
+            gen("demo", "старый handoff", "дайджест", 8000, None)
+            self.assertEqual(len(captured_prompts), 1)
+            self.assertIn("Вытесняй устаревшие", captured_prompts[0])
+            self.assertIn("archive/handoffs/", captured_prompts[0])
+            self.assertIn("log/demo.md", captured_prompts[0])
+            self.assertIn("Следующий шаг", captured_prompts[0])
 
 
 if __name__ == "__main__":

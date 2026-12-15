@@ -358,6 +358,8 @@ class SessionBridgeCliTests(unittest.TestCase):
                     [sys.executable, str(REPO / "bin/oneam"), "bridge", *args, "--db", str(db), "--json"],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     env=env,
                     check=False,
                 )
@@ -486,6 +488,8 @@ class SessionBridgeHttpTests(unittest.TestCase):
                 [sys.executable, str(REPO / "bin/oneam"), "bridge", *args, "--json"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 env=cli_env,
                 check=False,
             )
@@ -562,11 +566,15 @@ class SessionBridgeHttpTests(unittest.TestCase):
 
         # Insert legacy row with raw recipient='agy' directly into SQLite to verify backward compat
         import sqlite3
-        with sqlite3.connect(self.db_path) as conn:
+        conn = sqlite3.connect(self.db_path)
+        try:
             conn.execute(
                 "INSERT INTO messages(id, sender, recipient, kind, priority, created, state, body, summary, digest, idem, active_stop) "
                 "VALUES ('legacy-agy-1', 'worker-node', 'agy', 'task', 0, 1000, 'queued', 'Старое письмо', 'Legacy', 'd1', 'idem-legacy', 0)"
             )
+            conn.commit()
+        finally:
+            conn.close()
 
         # status(None, recipient='rig') works locally and over HTTP, returning both rig and legacy agy rows
         local_rows = local.status(None, recipient="rig")
@@ -579,7 +587,7 @@ class SessionBridgeHttpTests(unittest.TestCase):
         send_res = subprocess.run(
             [sys.executable, str(REPO / "bin/oneam"), "bridge", "send", "--db", str(self.db_path),
              "--from", "gemini", "--to", "agy", "--topic", "cli-default-rev", "--message", "Проверка", "--json"],
-            capture_output=True, text=True, env=clean_env, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=clean_env, check=False,
         )
         self.assertEqual(send_res.returncode, 0, send_res.stderr)
         send_payload = json.loads(send_res.stdout)
@@ -589,7 +597,7 @@ class SessionBridgeHttpTests(unittest.TestCase):
         st_res = subprocess.run(
             [sys.executable, str(REPO / "bin/oneam"), "bridge", "status", "--db", str(self.db_path),
              "--to", "rig", "--json"],
-            capture_output=True, text=True, env=clean_env, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=clean_env, check=False,
         )
         self.assertEqual(st_res.returncode, 0, st_res.stderr)
         st_ids = {m["id"] for m in json.loads(st_res.stdout)["messages"]}

@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.codex/oneam/session_handoff.py\"",
+            "command": "python3 \"$HOME/.codex/oneam/session_handoff.py\" || python \"$HOME/.codex/oneam/session_handoff.py\" || py -3 \"$HOME/.codex/oneam/session_handoff.py\"",
             "timeout": 8
           }
         ]

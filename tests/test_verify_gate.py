@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -23,6 +24,8 @@ def _git(repo: Path, *args: str) -> str:
         cwd=str(repo),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=True,
     )
     return proc.stdout.strip()
@@ -113,9 +116,11 @@ class VerifyGateTests(unittest.TestCase):
 
             # CLI --strict должен вернуть 1
             proc = subprocess.run(
-                ["python3", str(SCRIPT_PATH), "--repo", str(repo), "--strict", "--json"],
+                [sys.executable, str(SCRIPT_PATH), "--repo", str(repo), "--strict", "--json"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(proc.returncode, 1)

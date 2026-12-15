@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -188,8 +189,9 @@ def detect_github_repo(workspace, timeout=1.0):
     if not (workspace / ".git").exists():
         return None
     try:
+        git_bin = (shutil.which("git") or "git") if os.name == "nt" else "git"
         result = subprocess.run(
-            ["git", "-C", str(workspace), "remote", "get-url", "origin"],
+            [git_bin, "-C", str(workspace), "remote", "get-url", "origin"],
             timeout=timeout, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, encoding="utf-8", errors="replace",
             env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
@@ -233,8 +235,9 @@ def resolve_github_issues(workspace, config=None, root=None):
     limit = positive_int(config, "session_issues_limit", 10)
     timeout = min(positive_int(config, "session_issues_timeout_sec", 3), 5)
     try:
+        gh_bin = (shutil.which("gh") or "gh") if os.name == "nt" else "gh"
         result = subprocess.run(
-            ["gh", "issue", "list", "--repo", repo, "--state", "open", "--limit",
+            [gh_bin, "issue", "list", "--repo", repo, "--state", "open", "--limit",
              str(limit), "--json", "number,title,labels"],
             timeout=timeout, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, encoding="utf-8",

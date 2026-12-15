@@ -8,10 +8,18 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 
 sys.dont_write_bytecode = True
+for _stream in (sys.stdout, sys.stderr):
+    _reconfigure = getattr(_stream, "reconfigure", None)
+    if callable(_reconfigure):
+        try:
+            _reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "adapters"))
@@ -61,8 +69,9 @@ def compact(value, limit=160):
 
 def command(args, timeout, cwd=None):
     try:
+        resolved = [shutil.which(args[0]) or args[0], *args[1:]]
         result = subprocess.run(
-            args, cwd=cwd, timeout=timeout, check=False,
+            resolved, cwd=cwd, timeout=timeout, check=False,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, encoding="utf-8", errors="replace",
             env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GH_PROMPT_DISABLED": "1"},

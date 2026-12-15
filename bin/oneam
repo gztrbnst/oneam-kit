@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
+import subprocess
 import sys
 import time
 
@@ -405,6 +407,11 @@ def go(args):
         print(f"OneAM: не удалось открыть {target} ({error.strerror})", file=sys.stderr)
         return 1
     try:
+        if os.name == "nt":
+            resolved = shutil.which(cmd[0])
+            if not resolved:
+                raise FileNotFoundError(cmd[0])
+            return subprocess.run([resolved, *cmd[1:]], check=False).returncode
         os.execvp(cmd[0], cmd)
     except FileNotFoundError:
         print(f"OneAM: команда {cmd[0]} не найдена в PATH", file=sys.stderr)

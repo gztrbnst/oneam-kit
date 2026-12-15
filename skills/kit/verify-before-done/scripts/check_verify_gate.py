@@ -23,6 +23,14 @@ import sys
 from pathlib import Path
 from typing import Any
 
+for _stream in (sys.stdout, sys.stderr):
+    _reconfigure = getattr(_stream, "reconfigure", None)
+    if callable(_reconfigure):
+        try:
+            _reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
 TEST_PATH_RE = re.compile(
     r"(^|/)(tests?|__tests__|spec|specs)/"
     r"|(^|/)test_[^/]+\.py$"

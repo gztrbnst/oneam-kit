@@ -182,6 +182,7 @@ class RailsIntegrationTests(unittest.TestCase):
         self.env = {
             **os.environ,
             "HOME": str(self.home),
+            "USERPROFILE": str(self.home),
             "PYTHONIOENCODING": "utf-8",
             "GIT_AUTHOR_NAME": "Test User",
             "GIT_AUTHOR_EMAIL": "test@example.com",
@@ -212,6 +213,7 @@ class RailsIntegrationTests(unittest.TestCase):
         self.run_cmd("git", "init", "-b", "main", cwd=repo)
         return repo
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh test")
     @unittest.skipUnless(shutil.which("bash"), "bash is not available in PATH")
     def test_install_sh_rails_and_preserves_existing_hook(self):
         hooks_dir = self.home / ".config/oneam/git-hooks"

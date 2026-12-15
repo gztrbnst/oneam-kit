@@ -6,10 +6,18 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 
 sys.dont_write_bytecode = True
+for _stream in (sys.stdout, sys.stderr):
+    _reconfigure = getattr(_stream, "reconfigure", None)
+    if callable(_reconfigure):
+        try:
+            _reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "adapters"))
 from handoff import detect_github_repo
 
@@ -43,8 +51,9 @@ def main():
                 print(shlex.join(command))
                 continue
             try:
+                resolved = [shutil.which(command[0]) or command[0], *command[1:]]
                 result = subprocess.run(
-                    command, stdin=subprocess.DEVNULL,
+                    resolved, stdin=subprocess.DEVNULL,
                     env={**os.environ, "GH_PROMPT_DISABLED": "1"},
                 )
             except OSError:

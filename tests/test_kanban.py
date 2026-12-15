@@ -424,6 +424,8 @@ class TestVikunjaProviderAndCli(unittest.TestCase):
             [sys.executable, str(REPO / "bin/oneam"), "kanban", "health", "--json"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             env=env,
             check=False,
         )
@@ -444,6 +446,8 @@ class TestVikunjaProviderAndCli(unittest.TestCase):
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             env=env,
             check=False,
         )
@@ -486,6 +490,8 @@ class TestVikunjaProviderAndCli(unittest.TestCase):
                 ],
                 capture_output=True,
                 text=True,
+            encoding="utf-8",
+            errors="replace",
                 env=env,
                 check=False,
             )
@@ -508,6 +514,8 @@ class TestVikunjaProviderAndCli(unittest.TestCase):
                 ],
                 capture_output=True,
                 text=True,
+            encoding="utf-8",
+            errors="replace",
                 env=env,
                 check=False,
             )
@@ -551,6 +559,8 @@ class TestVikunjaProviderAndCli(unittest.TestCase):
                 ],
                 capture_output=True,
                 text=True,
+            encoding="utf-8",
+            errors="replace",
                 env=env,
                 check=False,
             )
@@ -574,6 +584,8 @@ class TestVikunjaProviderAndCli(unittest.TestCase):
                 ],
                 capture_output=True,
                 text=True,
+            encoding="utf-8",
+            errors="replace",
                 env=env,
                 check=False,
             )
@@ -593,6 +605,8 @@ class TestVikunjaProviderAndCli(unittest.TestCase):
                 ],
                 capture_output=True,
                 text=True,
+            encoding="utf-8",
+            errors="replace",
                 env=env,
                 check=False,
             )

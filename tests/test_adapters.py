@@ -78,6 +78,8 @@ class AdapterCliAndOpenCodeInstallerTests(unittest.TestCase):
             [sys.executable, str(REPO / "bin/oneam"), "adapter", "list", "--json"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         self.assertEqual(lst.returncode, 0, lst.stderr)
@@ -88,6 +90,8 @@ class AdapterCliAndOpenCodeInstallerTests(unittest.TestCase):
             [sys.executable, str(REPO / "bin/oneam"), "adapter", "show", "opencode", "--json"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         self.assertEqual(shw.returncode, 0, shw.stderr)
@@ -99,6 +103,8 @@ class AdapterCliAndOpenCodeInstallerTests(unittest.TestCase):
                 [sys.executable, str(REPO / "bin/oneam"), "adapter", "render", "opencode", "--profile", "safe-cloud", "--out", str(out)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(first.returncode, 0, first.stderr)
@@ -108,6 +114,8 @@ class AdapterCliAndOpenCodeInstallerTests(unittest.TestCase):
                 [sys.executable, str(REPO / "bin/oneam"), "adapter", "render", "opencode", "--profile", "local-full", "--out", str(out)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(second.returncode, 1)
@@ -116,15 +124,18 @@ class AdapterCliAndOpenCodeInstallerTests(unittest.TestCase):
                 [sys.executable, str(REPO / "bin/oneam"), "adapter", "render", "opencode", "--profile", "local-full", "--out", str(out), "--force"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(forced.returncode, 0, forced.stderr)
             self.assertIn("profile=local-full", out.read_text(encoding="utf-8"))
 
+    @unittest.skipIf(os.name == "nt", "POSIX install.sh test")
     def test_opencode_installer_preserves_existing_skill_and_go_dry_run_works(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
-            env = {**os.environ, "HOME": str(home)}
+            env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home)}
             existing = home / ".config/opencode/skills/oneam-wiki"
             existing.mkdir(parents=True)
             marker = existing / "SKILL.md"
@@ -134,6 +145,8 @@ class AdapterCliAndOpenCodeInstallerTests(unittest.TestCase):
                 [str(REPO / "install.sh"), "--target", "opencode", "--all"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 env=env,
                 check=False,
             )
@@ -148,6 +161,8 @@ class AdapterCliAndOpenCodeInstallerTests(unittest.TestCase):
                 [sys.executable, str(REPO / "bin/oneam"), "go", "opencode", str(proj), "--model", "local", "--dry-run"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 env=env,
                 check=False,
             )
@@ -158,6 +173,8 @@ class AdapterCliAndOpenCodeInstallerTests(unittest.TestCase):
                 [sys.executable, str(REPO / "bin/oneam"), "doctor"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 env=env,
                 check=False,
             )
@@ -186,11 +203,13 @@ class AdapterCliAndOpenCodeInstallerTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            env = {**os.environ, "HOME": str(home)}
+            env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home)}
             doc = subprocess.run(
                 [sys.executable, str(REPO / "bin/oneam"), "doctor"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 env=env,
                 check=False,
             )
