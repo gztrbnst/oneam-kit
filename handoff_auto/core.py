@@ -69,6 +69,46 @@ class IncompleteHandoffError(ValueError):
         super().__init__(f"DEGRADED (missing-source): неполный handoff — {detail}")
 
 
+def _find_unclosed_backtick(line: str) -> int | None:
+    """Return the start index of an unclosed Markdown inline code span, or None.
+
+    Follows CommonMark rules: backslashes escape backticks only *outside* code spans;
+    inside a code span (e.g. Windows paths like `` `C:\\OneAM\\` ``), backslashes are
+    literal and do not escape the closing backtick(s).
+    """
+    i = 0
+    n = len(line)
+    open_ticks = 0
+    open_pos: int | None = None
+
+    while i < n:
+        ch = line[i]
+        if open_ticks == 0:
+            if ch == "\\" and i + 1 < n and line[i + 1] in ("\\", "`"):
+                i += 2
+                continue
+            if ch == "`":
+                start = i
+                while i < n and line[i] == "`":
+                    i += 1
+                open_ticks = i - start
+                open_pos = start
+                continue
+            i += 1
+        else:
+            if ch == "`":
+                start = i
+                while i < n and line[i] == "`":
+                    i += 1
+                if i - start == open_ticks:
+                    open_ticks = 0
+                    open_pos = None
+                continue
+            i += 1
+
+    return open_pos
+
+
 def validate_handoff_completeness(
     text: str,
     *,
@@ -106,8 +146,7 @@ def validate_handoff_completeness(
                 found_headings[heading_name] = idx
             heading_indices.append(idx)
 
-        unescaped = raw_line.replace("\\`", "")
-        if unescaped.count("`") % 2 != 0:
+        if _find_unclosed_backtick(raw_line) is not None:
             unclosed_backtick_lines.append(idx + 1)
 
     if in_fence is not None:
@@ -734,10 +773,9 @@ def _safe_truncate_line_utf8(line: str, max_bytes: int) -> str:
     if max_bytes <= ellipsis_bytes:
         return truncate_utf8(line, max_bytes).rstrip()
     cut = truncate_utf8(line, max_bytes - ellipsis_bytes).rstrip()
-    if cut.replace("\\`", "").count("`") % 2 != 0:
-        last_bt = cut.rfind("`")
-        if last_bt != -1:
-            cut = cut[:last_bt].rstrip()
+    unclosed_pos = _find_unclosed_backtick(cut)
+    if unclosed_pos is not None:
+        cut = cut[:unclosed_pos].rstrip()
     if not cut:
         return ellipsis
     return cut + ellipsis

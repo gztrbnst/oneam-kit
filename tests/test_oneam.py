@@ -174,7 +174,7 @@ class GitHubIssuesTests(IsolatedHome):
     def test_vault_does_not_start_processes(self):
         (self.root / ".git").mkdir()
         alias = self.home / "vault-link"
-        alias.symlink_to(self.root, target_is_directory=True)
+        self.symlink_or_skip(alias, self.root, target_is_directory=True)
         self.config(root=str(self.root))
         with patch.object(handoff.subprocess, "run") as run:
             self.assertIsNone(handoff.resolve_github_issues(alias))

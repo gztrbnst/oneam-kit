@@ -1017,6 +1017,38 @@ class HandoffAutoTests(unittest.TestCase):
             self.assertIn("log/demo.md", captured_prompts[0])
             self.assertIn("Следующий шаг", captured_prompts[0])
 
+    def test_backtick_validation_allows_windows_trailing_backslash_paths(self) -> None:
+        from handoff_auto.core import _safe_truncate_line_utf8
+
+        handoff_with_win_paths = (
+            "# Handoff: win-demo\n\n"
+            "## Дата/ветка\n- 2026-12-15, main\n\n"
+            "## Состояние сейчас\n"
+            "- Репозиторий в `C:\\OneAM\\oneam\\` и архив в `D:\\vault\\archive\\`\n"
+            "- Экранированный вне кода \\`символ и двойной ``code with ` inside``\n"
+            "- Слэш перед кодом \\\\`C:\\temp\\`\n\n"
+            "## Принятые решения\n- Ок\n\n"
+            "## В работе\n- Ок\n\n"
+            "## Ограничения/нельзя\n- Ок\n\n"
+            "## Следующий шаг\n- Проверить `C:\\OneAM\\oneam\\`\n"
+        )
+        self.assertEqual(validate_handoff_completeness(handoff_with_win_paths), [])
+
+        # Truly unclosed backtick with Windows path must still be flagged
+        broken = handoff_with_win_paths + "- Обрыв `C:\\OneAM\\oneam\\\n"
+        self.assertTrue(any("бэктик" in p for p in validate_handoff_completeness(broken)))
+
+        # Truncating a line with a trailing-backslash code span must not corrupt it or falsely strip it
+        line = "- Путь `C:\\OneAM\\` и длинный хвост текста для обрезки"
+        truncated = _safe_truncate_line_utf8(line, 40)
+        self.assertIn("`C:\\OneAM\\`", truncated)
+        self.assertEqual(
+            validate_handoff_completeness(
+                handoff_with_win_paths.replace("- Ок\n", f"{truncated}\n", 1)
+            ),
+            [],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
