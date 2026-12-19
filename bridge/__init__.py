@@ -11,6 +11,8 @@ from .http_transport import (
     serve_bridge,
     verify_bearer_token,
 )
+from .storage import BridgeStorage
+from .sqlite_storage import SQLiteStorage
 from .store import (
     DEFAULT_BUDGET,
     MAX_MESSAGE_LENGTH,
@@ -35,6 +37,8 @@ __all__ = [
     "BridgeRemoteConfig",
     "RemoteSessionBridge",
     "SessionBridge",
+    "BridgeStorage",
+    "SQLiteStorage",
     "default_db_path",
     "format_delivery_context",
     "load_remote_config",

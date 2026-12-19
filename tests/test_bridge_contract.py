@@ -128,16 +128,16 @@ class LocalContract(BridgeContract, unittest.TestCase):
                 conn = Mock()
                 conn.execute.side_effect = [sqlite3.OperationalError("database is locked")] + [None] * 8
                 clock = [0, 6 if timeout else 1]
-                with patch("bridge.store.sqlite3.connect", return_value=conn), \
-                        patch("bridge.store.time.monotonic", side_effect=clock), \
-                        patch.object(self.owner, "_ensure_schema"):
+                with patch("bridge.sqlite_storage.sqlite3.connect", return_value=conn), \
+                        patch("bridge.sqlite_storage.time.monotonic", side_effect=clock), \
+                        patch.object(self.owner.storage, "_ensure_schema"):
                     if timeout:
                         with self.assertRaises(sqlite3.OperationalError):
-                            with self.owner._transaction():
+                            with self.owner.storage.write():
                                 self.fail("transaction started after timeout")
                         self.assertEqual(conn.execute.call_count, 1)
                     else:
-                        with self.owner._transaction():
+                        with self.owner.storage.write():
                             pass
                         calls = [call.args[0] for call in conn.execute.call_args_list]
                         self.assertEqual(calls[0], calls[1])

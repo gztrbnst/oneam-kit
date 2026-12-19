@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
-from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
-import sqlite3
 import time
-from typing import Any, Iterator, Mapping
+from typing import Any, Mapping
 import uuid
+
+from .sqlite_storage import SCHEMA_VERSION, SQLiteStorage
+from .storage import Addresses, BridgeError, BridgeReader, BridgeStorage, Row
 
 MAX_MESSAGE_LENGTH = 12000
 DEFAULT_BUDGET = 12000
@@ -125,79 +126,6 @@ _PRIORITY = {
     "status": -10,
 }
 
-SCHEMA_VERSION = 1
-
-_PRAGMAS = (
-    "PRAGMA busy_timeout = 5000",
-    "PRAGMA secure_delete = ON",
-    "PRAGMA journal_mode = WAL",
-)
-
-_MIGRATIONS: dict[int, tuple[str, ...]] = {
-    1: (
-        """
-        CREATE TABLE IF NOT EXISTS sessions (
-            session_id TEXT PRIMARY KEY,
-            harness TEXT NOT NULL,
-            role TEXT NOT NULL,
-            workspace TEXT NOT NULL,
-            pid INTEGER,
-            transcript TEXT,
-            metadata_json TEXT NOT NULL DEFAULT '{}',
-            first_seen INTEGER NOT NULL,
-            last_seen INTEGER NOT NULL,
-            ttl_sec INTEGER NOT NULL DEFAULT 3600
-        )
-        """,
-        """
-        CREATE TABLE IF NOT EXISTS messages (
-            seq INTEGER PRIMARY KEY AUTOINCREMENT,
-            id TEXT UNIQUE NOT NULL,
-            sender TEXT NOT NULL,
-            recipient TEXT NOT NULL,
-            topic TEXT,
-            revision INTEGER,
-            kind TEXT NOT NULL,
-            priority INTEGER NOT NULL,
-            created INTEGER NOT NULL,
-            expires INTEGER,
-            state TEXT NOT NULL,
-            body TEXT,
-            summary TEXT NOT NULL,
-            digest TEXT NOT NULL,
-            idem TEXT NOT NULL,
-            superseded_by TEXT,
-            offered INTEGER,
-            delivered INTEGER,
-            cancelled INTEGER,
-            active_stop INTEGER NOT NULL DEFAULT 0,
-            evidence TEXT,
-            UNIQUE(sender, idem)
-        )
-        """,
-        """
-        CREATE TABLE IF NOT EXISTS wakes (
-            recipient TEXT PRIMARY KEY,
-            token TEXT NOT NULL,
-            state TEXT NOT NULL,
-            transport TEXT,
-            native_id TEXT,
-            updated INTEGER NOT NULL,
-            error TEXT
-        )
-        """,
-        """
-        CREATE INDEX IF NOT EXISTS pending_recipient
-            ON messages(recipient, state, priority, seq)
-        """,
-    ),
-}
-
-
-class BridgeError(ValueError):
-    """Validation or protocol error in session-bridge."""
-
-
 def default_db_path(home: Path | None = None, *, env: Mapping[str, str] | None = None) -> Path:
     source = os.environ if env is None else env
     explicit = source.get("ONEAM_BRIDGE_DB")
@@ -232,7 +160,7 @@ def _parse_iso_ms(value: str) -> int:
     return int(dt.astimezone(timezone.utc).timestamp() * 1000)
 
 
-def _row_metadata(row: sqlite3.Row | None) -> dict[str, Any] | None:
+def _row_metadata(row: Row | None) -> dict[str, Any] | None:
     if row is None:
         return None
     data = dict(row)
@@ -274,80 +202,16 @@ def format_delivery_context(messages: list[dict[str, Any]]) -> str:
 
 
 class SessionBridge:
-    """Thread/process-safe SQLite session-bridge 2.0 store."""
+    """Delivery rules over a transactional storage backend."""
 
-    def __init__(self, db_path: Path | None = None) -> None:
-        self.db_path = (db_path or default_db_path()).expanduser()
+    def __init__(self, db_path: Path | None = None, *, storage: BridgeStorage | None = None) -> None:
+        if storage is not None and db_path is not None:
+            raise BridgeError("choose storage or db_path")
+        self.storage: BridgeStorage = storage if storage is not None else SQLiteStorage(db_path or default_db_path())
 
-    @staticmethod
-    def _ensure_schema(conn: sqlite3.Connection) -> None:
-        version = int(conn.execute("PRAGMA user_version").fetchone()[0])
-        if version == SCHEMA_VERSION:
-            return
-        if version > SCHEMA_VERSION:
-            raise BridgeError(
-                f"неподдерживаемая версия схемы БД: {version} (поддерживается <= {SCHEMA_VERSION})"
-            )
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            current = int(conn.execute("PRAGMA user_version").fetchone()[0])
-            if current > SCHEMA_VERSION:
-                raise BridgeError(
-                    f"неподдерживаемая версия схемы БД: {current} (поддерживается <= {SCHEMA_VERSION})"
-                )
-            for target in range(current + 1, SCHEMA_VERSION + 1):
-                for stmt in _MIGRATIONS[target]:
-                    conn.execute(stmt)
-                conn.execute(f"PRAGMA user_version = {target}")
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
-
-    @contextmanager
-    def _transaction(self) -> Iterator[sqlite3.Connection]:
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        try:
-            # Concurrent first opens can return SQLITE_BUSY while enabling WAL
-            # without waiting for busy_timeout. Never replay a transaction.
-            deadline = time.monotonic() + 5.0
-            for pragma in _PRAGMAS:
-                while True:
-                    try:
-                        conn.execute(pragma)
-                        break
-                    except sqlite3.OperationalError as exc:
-                        # Python 3.10 lacks sqlite_errorcode.
-                        code = getattr(exc, "sqlite_errorcode", None)
-                        busy = str(exc) == "database is locked" if code is None else code == sqlite3.SQLITE_BUSY
-                        if not busy or time.monotonic() >= deadline:
-                            raise
-                        time.sleep(0.01)
-            self._ensure_schema(conn)
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                yield conn
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-        finally:
-            conn.close()
-
-    @staticmethod
-    def _expire(conn: sqlite3.Connection, now: int) -> None:
-        conn.execute(
-            "UPDATE messages SET state='expired', body=NULL "
-            "WHERE state='queued' AND kind='status' AND expires IS NOT NULL AND expires <= ?",
-            (now,),
-        )
-        conn.execute(
-            "UPDATE messages SET state='needs-review' "
-            "WHERE state='queued' AND kind='task' AND expires IS NOT NULL AND expires <= ?",
-            (now,),
-        )
+    @property
+    def db_path(self) -> Path | None:
+        return self.storage.db_path if isinstance(self.storage, SQLiteStorage) else None
 
     def register_session(
         self,
@@ -372,46 +236,19 @@ class SessionBridge:
         meta_json = json.dumps(metadata or {}, ensure_ascii=False)
         clean_pid = pid if isinstance(pid, int) and pid > 0 else None
 
-        with self._transaction() as conn:
-            prev = conn.execute(
-                "SELECT first_seen, role, transcript FROM sessions WHERE session_id = ?",
-                (session_id,),
-            ).fetchone()
+        with self.storage.write() as tx:
+            prev = tx.session(session_id)
             first_seen = int(prev["first_seen"]) if prev else ts
             kept_role = role or (prev["role"] if prev else "worker")
             kept_transcript = transcript if transcript is not None else (prev["transcript"] if prev else None)
-            conn.execute(
-                """
-                INSERT INTO sessions(session_id, harness, role, workspace, pid, transcript, metadata_json, first_seen, last_seen, ttl_sec)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(session_id) DO UPDATE SET
-                    harness=excluded.harness,
-                    role=excluded.role,
-                    workspace=excluded.workspace,
-                    pid=excluded.pid,
-                    transcript=excluded.transcript,
-                    metadata_json=excluded.metadata_json,
-                    last_seen=excluded.last_seen,
-                    ttl_sec=excluded.ttl_sec
-                """,
-                (
-                    session_id,
-                    harness,
-                    kept_role,
-                    workspace,
-                    clean_pid,
-                    kept_transcript,
-                    meta_json,
-                    first_seen,
-                    ts,
-                    ttl_sec,
-                ),
-            )
-            row = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+            tx.save_session(session_id, harness, kept_role, workspace, clean_pid, kept_transcript,
+                            meta_json, first_seen, ts, ttl_sec)
+            row = tx.session(session_id)
+            assert row is not None
         return self._format_session(row, ts)
 
     @staticmethod
-    def _format_session(row: sqlite3.Row, now: int) -> dict[str, Any]:
+    def _format_session(row: Row, now: int) -> dict[str, Any]:
         data = dict(row)
         age_ms = max(0, now - int(data["last_seen"]))
         ttl_ms = int(data["ttl_sec"]) * 1000
@@ -425,8 +262,8 @@ class SessionBridge:
 
     def list_sessions(self, *, include_stale: bool = False, now: int | None = None) -> list[dict[str, Any]]:
         ts = _now_ms(now)
-        with self._transaction() as conn:
-            rows = conn.execute("SELECT * FROM sessions ORDER BY last_seen DESC").fetchall()
+        with self.storage.write() as tx:
+            rows = tx.sessions()
         formatted = [self._format_session(row, ts) for row in rows]
         if not include_stale:
             return [item for item in formatted if item["status"] == "live"]
@@ -485,12 +322,9 @@ class SessionBridge:
         if not isinstance(idem, str) or not idem or len(idem) > 200:
             raise BridgeError("некорректный idempotency_key (1..200 символов)")
 
-        with self._transaction() as conn:
-            self._expire(conn, ts)
-            prior = conn.execute(
-                "SELECT * FROM messages WHERE sender = ? AND idem = ?",
-                (sender, idem),
-            ).fetchone()
+        with self.storage.write() as tx:
+            tx.expire(ts)
+            prior = tx.by_key(sender, idem)
             if prior is not None:
                 if prior["digest"] != digest:
                     raise BridgeError("idempotency_key повторно использован с другим содержимым")
@@ -501,11 +335,7 @@ class SessionBridge:
 
             previous = None
             if topic is not None:
-                previous = conn.execute(
-                    "SELECT * FROM messages WHERE sender = ? AND recipient = ? AND topic = ? "
-                    "ORDER BY revision DESC LIMIT 1",
-                    (sender, recipient, topic),
-                ).fetchone()
+                previous = tx.latest(sender, recipient, topic)
                 if previous is not None and previous["revision"] == revision:
                     raise BridgeError("ревизия уже существует с другим содержимым/ключом")
 
@@ -513,7 +343,7 @@ class SessionBridge:
 
             explicit = None
             if supersedes is not None:
-                explicit = conn.execute("SELECT * FROM messages WHERE id = ?", (supersedes,)).fetchone()
+                explicit = tx.message(supersedes)
                 if (
                     explicit is None
                     or explicit["sender"] != sender
@@ -543,49 +373,16 @@ class SessionBridge:
             superseded_by = previous["id"] if older and previous is not None else None
             active_stop = 1 if (not older and kind == "stop") else 0
 
-            conn.execute(
-                """
-                INSERT INTO messages(
-                    id, sender, recipient, topic, revision, kind, priority,
-                    created, expires, state, body, summary, digest, idem,
-                    superseded_by, active_stop
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    msg_id,
-                    sender,
-                    recipient,
-                    topic,
-                    revision,
-                    kind,
-                    priority,
-                    ts,
-                    expires_ms,
-                    state,
-                    stored_body,
-                    clean_summary,
-                    digest,
-                    idem,
-                    superseded_by,
-                    active_stop,
-                ),
-            )
+            tx.insert({
+                "id": msg_id, "sender": sender, "recipient": recipient, "topic": topic,
+                "revision": revision, "kind": kind, "priority": priority, "created": ts,
+                "expires": expires_ms, "state": state, "body": stored_body, "summary": clean_summary,
+                "digest": digest, "idem": idem, "superseded_by": superseded_by, "active_stop": active_stop,
+            })
 
             if not older and topic is not None and revision is not None:
-                conn.execute(
-                    "UPDATE messages SET state='superseded', body=NULL, superseded_by=? "
-                    "WHERE sender=? AND recipient=? AND topic=? AND revision<? "
-                    "AND state IN ('queued', 'needs-review') AND active_stop=0",
-                    (msg_id, sender, recipient, topic, revision),
-                )
-                conn.execute(
-                    "UPDATE messages SET superseded_by=? "
-                    "WHERE sender=? AND recipient=? AND topic=? AND revision<? "
-                    "AND state IN ('offered', 'delivered-to-context')",
-                    (msg_id, sender, recipient, topic, revision),
-                )
-
-            row = conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
+                tx.supersede(msg_id, sender, recipient, topic, revision)
+            row = tx.message(msg_id)
         result = _row_metadata(row)
         assert result is not None
         result["duplicate"] = False
@@ -609,25 +406,12 @@ class SessionBridge:
         ts = _now_ms(now)
         remaining = int(budget)
         recipients = expand_agent_aliases(recipient)
-        rcpt_placeholders = ",".join("?" for _ in recipients)
 
-        with self._transaction() as conn:
-            self._expire(conn, ts)
-            conn.execute(
-                f"UPDATE messages SET state='queued', offered=NULL "
-                f"WHERE recipient IN ({rcpt_placeholders}) AND (? IS NULL OR sender=?) "
-                f"AND state='offered' AND offered < ? "
-                f"AND superseded_by IS NULL AND cancelled IS NULL",
-                (*recipients, sender, sender, ts - OFFER_RETRY_MS),
-            )
-            self._expire(conn, ts)
-            rows = conn.execute(
-                f"SELECT * FROM messages WHERE recipient IN ({rcpt_placeholders}) "
-                f"AND (? IS NULL OR sender=?) "
-                f"AND state IN ('queued', 'needs-review') "
-                f"ORDER BY priority DESC, seq ASC",
-                (*recipients, sender, sender),
-            ).fetchall()
+        with self.storage.write() as tx:
+            tx.expire(ts)
+            tx.requeue(recipients, sender, ts - OFFER_RETRY_MS)
+            tx.expire(ts)
+            rows = tx.candidates(recipients, sender)
 
             offered: list[dict[str, Any]] = []
             for row in rows:
@@ -645,7 +429,7 @@ class SessionBridge:
                 if body_bytes > remaining:
                     continue
                 remaining -= body_bytes
-                conn.execute("UPDATE messages SET state='offered', offered=? WHERE id=?", (ts, row["id"]))
+                tx.mark_offered(row["id"], ts)
                 meta = _row_metadata(row)
                 assert meta is not None
                 meta["state"] = "offered"
@@ -673,13 +457,9 @@ class SessionBridge:
         ev_payload.setdefault("marker", f"BRIDGE-CONTEXT:{message_id}")
 
         recipients = expand_agent_aliases(recipient)
-        rcpt_placeholders = ",".join("?" for _ in recipients)
 
-        with self._transaction() as conn:
-            row = conn.execute(
-                f"SELECT * FROM messages WHERE id=? AND recipient IN ({rcpt_placeholders})",
-                (message_id, *recipients),
-            ).fetchone()
+        with self.storage.write() as tx:
+            row = tx.for_recipient(message_id, recipients)
             if row is None:
                 raise BridgeError("сообщение не найдено для указанного получателя")
             if row["state"] == "delivered-to-context":
@@ -688,69 +468,11 @@ class SessionBridge:
                 return meta
             if row["state"] != "offered":
                 raise BridgeError(f"подтвердить можно только offered-сообщение (сейчас state={row['state']})")
-            conn.execute(
-                f"UPDATE messages SET state='delivered-to-context', delivered=?, body=NULL, evidence=? "
-                f"WHERE id=? AND recipient IN ({rcpt_placeholders}) AND state='offered'",
-                (ts, json.dumps(ev_payload, ensure_ascii=False), message_id, *recipients),
-            )
-            updated = conn.execute("SELECT * FROM messages WHERE id=?", (message_id,)).fetchone()
+            tx.acknowledge(message_id, recipients, ts, json.dumps(ev_payload, ensure_ascii=False))
+            updated = tx.message(message_id)
         meta = _row_metadata(updated)
         assert meta is not None
         return meta
-
-    def cancel_bulk(
-        self,
-        *,
-        sender: str,
-        recipient: str | None = None,
-        reason: str = "bulk cancel",
-        now: int | None = None,
-    ) -> dict[str, Any]:
-        """Cancel all pending/offered/needs-review messages from a given sender (optionally scoped to recipient)."""
-        if not _IDENT_RE.fullmatch(sender or ""):
-            raise BridgeError("требуется корректный sender")
-        if recipient is not None and not _IDENT_RE.fullmatch(recipient or ""):
-            raise BridgeError("некорректный recipient")
-        if not isinstance(reason, str) or not reason.strip() or len(reason) > 500:
-            raise BridgeError("требуется явная причина отмены (1..500 символов)")
-        ts = _now_ms(now)
-        with self._transaction() as conn:
-            if recipient is None:
-                rows = conn.execute(
-                    "SELECT id FROM messages "
-                    "WHERE sender=? "
-                    "AND state IN ('queued', 'needs-review', 'offered') "
-                    "AND cancelled IS NULL "
-                    "ORDER BY seq ASC",
-                    (sender,),
-                ).fetchall()
-            else:
-                recipients = expand_agent_aliases(recipient)
-                rp = ",".join("?" for _ in recipients)
-                rows = conn.execute(
-                    f"SELECT id FROM messages "
-                    f"WHERE sender=? AND recipient IN ({rp}) "
-                    f"AND state IN ('queued', 'needs-review', 'offered') "
-                    f"AND cancelled IS NULL "
-                    f"ORDER BY seq ASC",
-                    (sender, *recipients),
-                ).fetchall()
-            ids = [row["id"] for row in rows]
-            if ids:
-                placeholders = ",".join("?" for _ in ids)
-                conn.execute(
-                    f"UPDATE messages SET state='cancelled', cancelled=?, active_stop=0, body=NULL "
-                    f"WHERE id IN ({placeholders})",
-                    (ts, *ids),
-                )
-        return {
-            "ok": True,
-            "sender": sender,
-            "recipient": recipient,
-            "reason": reason.strip(),
-            "cancelled_count": len(ids),
-            "cancelled_ids": ids,
-        }
 
     def status(
         self,
@@ -769,55 +491,38 @@ class SessionBridge:
             raise BridgeError("укажите actor или recipient")
         ts = _now_ms(now)
 
-        clauses: list[str] = []
-        params: list[Any] = []
-        if actor:
-            actor_names = expand_agent_aliases(actor)
-            ap = ",".join("?" for _ in actor_names)
-            clauses.append(f"(sender IN ({ap}) OR recipient IN ({ap}))")
-            params.extend(actor_names)
-            params.extend(actor_names)
-        if recipient:
-            rcpt_names = expand_agent_aliases(recipient)
-            rp = ",".join("?" for _ in rcpt_names)
-            clauses.append(f"recipient IN ({rp})")
-            params.extend(rcpt_names)
-        if message_id is not None:
-            clauses.append("id=?")
-            params.append(message_id)
-        order = "seq DESC"
+        actors = expand_agent_aliases(actor) if actor else ()
+        recipients = expand_agent_aliases(recipient) if recipient else ()
         if pending_only:
-            clauses.append("state IN ('queued', 'offered', 'needs-review')")
-            clauses.append("NOT (state='queued' AND kind='status' AND expires IS NOT NULL AND expires <= ?)")
-            params.append(ts)
-            order = "active_stop DESC, seq ASC"
-        where_sql = " AND ".join(clauses)
+            with self.storage.read() as reader:
+                if reader is None:
+                    return []
+                return self._status_rows(reader, actors, recipients, message_id, True, ts)
+        with self.storage.write() as tx:
+            tx.expire(ts)
+            return self._status_rows(tx, actors, recipients, message_id, False, ts)
 
-        with self._transaction() as conn:
-            if not pending_only:
-                self._expire(conn, ts)
-            rows = conn.execute(
-                f"SELECT * FROM messages WHERE {where_sql} ORDER BY {order} LIMIT 200",
-                tuple(params),
-            ).fetchall()
-            wakes_cache: dict[str, dict[str, Any]] = {}
-            results: list[dict[str, Any]] = []
-            for row in rows:
-                rcpt = row["recipient"]
-                if rcpt not in wakes_cache:
-                    wrow = conn.execute(
-                        "SELECT state, transport, native_id, updated, error FROM wakes WHERE recipient=?",
-                        (rcpt,),
-                    ).fetchone()
-                    wakes_cache[rcpt] = dict(wrow) if wrow is not None else {"state": "not-requested"}
-                meta = _row_metadata(row)
-                assert meta is not None
-                # Snapshot projects task expiry without changing delivery state.
-                if (pending_only and meta["state"] == "queued" and meta["kind"] == "task"
-                        and meta["expires"] is not None and meta["expires"] <= ts):
-                    meta["state"] = "needs-review"
-                meta["wake"] = wakes_cache[rcpt]
-                results.append(meta)
+    @staticmethod
+    def _status_rows(
+        tx: BridgeReader, actors: Addresses, recipients: Addresses,
+        message_id: str | None, pending_only: bool, ts: int,
+    ) -> list[dict[str, Any]]:
+        rows = tx.status(actors, recipients, message_id, pending_only, ts)
+        wakes_cache: dict[str, dict[str, Any]] = {}
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            rcpt = row["recipient"]
+            if rcpt not in wakes_cache:
+                wrow = tx.wake_metadata(rcpt)
+                wakes_cache[rcpt] = dict(wrow) if wrow is not None else {"state": "not-requested"}
+            meta = _row_metadata(row)
+            assert meta is not None
+            # Snapshot projects task expiry without changing delivery state.
+            if (pending_only and meta["state"] == "queued" and meta["kind"] == "task"
+                    and meta["expires"] is not None and meta["expires"] <= ts):
+                meta["state"] = "needs-review"
+            meta["wake"] = wakes_cache[rcpt]
+            results.append(meta)
         return results
 
     def cancel(
@@ -833,45 +538,24 @@ class SessionBridge:
         if not isinstance(reason, str) or not reason.strip() or len(reason) > 500:
             raise BridgeError("требуется явная причина отмены (1..500 символов)")
         ts = _now_ms(now)
-        with self._transaction() as conn:
-            row = conn.execute("SELECT * FROM messages WHERE id=?", (message_id,)).fetchone()
+        with self.storage.write() as tx:
+            row = tx.message(message_id)
             if row is None or row["sender"] != actor:
                 raise BridgeError("отменить сообщение может только его первоначальный отправитель")
             if row["cancelled"] is not None:
                 meta = _row_metadata(row)
                 assert meta is not None
                 return meta
-            conn.execute(
-                "UPDATE messages SET "
-                "state = CASE WHEN state IN ('queued', 'needs-review', 'offered') THEN 'cancelled' ELSE state END, "
-                "cancelled=?, active_stop=0, body=NULL "
-                "WHERE id=?",
-                (ts, message_id),
-            )
+            tx.cancel(message_id, ts)
             if row["offered"] is not None or row["delivered"] is not None:
                 control_id = str(uuid.uuid4())
                 control_body = (
                     f"Явная отмена отправителем {actor} сообщения {message_id}. "
                     f"Причина: {reason.strip()}. Это не новое разрешение человека."
                 )
-                conn.execute(
-                    """
-                    INSERT INTO messages(
-                        id, sender, recipient, kind, priority, created,
-                        state, body, summary, digest, idem
-                    ) VALUES (?, ?, ?, 'constraint', 90, ?, 'queued', ?, 'Явная отмена прежнего сообщения', ?, ?)
-                    """,
-                    (
-                        control_id,
-                        actor,
-                        row["recipient"],
-                        ts,
-                        control_body,
-                        _hash_payload(control_body),
-                        f"cancel:{message_id}",
-                    ),
-                )
-            updated = conn.execute("SELECT * FROM messages WHERE id=?", (message_id,)).fetchone()
+                tx.insert_control(control_id, actor, row["recipient"], ts, control_body,
+                                  _hash_payload(control_body), f"cancel:{message_id}")
+            updated = tx.message(message_id)
         meta = _row_metadata(updated)
         assert meta is not None
         return meta
@@ -892,35 +576,8 @@ class SessionBridge:
         if not isinstance(reason, str) or not reason.strip() or len(reason) > 500:
             raise BridgeError("требуется явная причина отмены (1..500 символов)")
         ts = _now_ms(now)
-        with self._transaction() as conn:
-            if recipient is None:
-                rows = conn.execute(
-                    "SELECT id FROM messages "
-                    "WHERE sender=? "
-                    "AND state IN ('queued', 'needs-review', 'offered') "
-                    "AND cancelled IS NULL "
-                    "ORDER BY seq ASC",
-                    (sender,),
-                ).fetchall()
-            else:
-                recipients = expand_agent_aliases(recipient)
-                rp = ",".join("?" for _ in recipients)
-                rows = conn.execute(
-                    f"SELECT id FROM messages "
-                    f"WHERE sender=? AND recipient IN ({rp}) "
-                    f"AND state IN ('queued', 'needs-review', 'offered') "
-                    f"AND cancelled IS NULL "
-                    f"ORDER BY seq ASC",
-                    (sender, *recipients),
-                ).fetchall()
-            ids = [row["id"] for row in rows]
-            if ids:
-                placeholders = ",".join("?" for _ in ids)
-                conn.execute(
-                    f"UPDATE messages SET state='cancelled', cancelled=?, active_stop=0, body=NULL "
-                    f"WHERE id IN ({placeholders})",
-                    (ts, *ids),
-                )
+        with self.storage.write() as tx:
+            ids = tx.cancel_bulk(sender, expand_agent_aliases(recipient) if recipient else (), ts)
         return {
             "ok": True,
             "sender": sender,
@@ -934,13 +591,10 @@ class SessionBridge:
         if not _IDENT_RE.fullmatch(recipient or ""):
             raise BridgeError("некорректный recipient")
         recipients = expand_agent_aliases(recipient)
-        placeholders = ",".join("?" for _ in recipients)
-        with self._transaction() as conn:
-            rows = conn.execute(
-                f"SELECT id, sender, topic, revision, summary, created FROM messages "
-                f"WHERE recipient IN ({placeholders}) AND active_stop=1 ORDER BY seq ASC",
-                recipients,
-            ).fetchall()
+        with self.storage.read() as tx:
+            if tx is None:
+                return []
+            rows = tx.stops(recipients)
         return [dict(row) for row in rows]
 
     def peek_inbox(
@@ -964,30 +618,10 @@ class SessionBridge:
         if not isinstance(limit, int) or limit <= 0:
             raise BridgeError("limit должен быть положительным целым")
         ts = _now_ms(now)
-        placeholders = ",".join("?" for _ in cleaned)
-        try:
-            self.db_path.stat()
-        except FileNotFoundError:
-            return [], False
-        uri = self.db_path.absolute().as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True, timeout=1.0)) as conn:
-            conn.row_factory = sqlite3.Row
-            if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
-                raise BridgeError("unsupported Bridge schema for read-only inbox")
-            rows = conn.execute(
-                f"""
-                SELECT id, sender, recipient, kind, summary, state, active_stop
-                FROM messages
-                WHERE recipient IN ({placeholders})
-                  AND (
-                      active_stop = 1
-                      OR (state IN ('queued', 'offered') AND (expires IS NULL OR expires > ?))
-                  )
-                ORDER BY active_stop DESC, priority DESC, seq ASC
-                LIMIT ?
-                """,
-                (*cleaned, ts, limit + 1),
-            ).fetchall()
+        with self.storage.read() as tx:
+            if tx is None:
+                return [], False
+            rows = tx.inbox(cleaned, ts, limit)
         has_more = len(rows) > limit
         items = [
             {
@@ -1007,33 +641,16 @@ class SessionBridge:
         if not _IDENT_RE.fullmatch(recipient or ""):
             raise BridgeError("некорректный recipient")
         ts = _now_ms(now)
-        with self._transaction() as conn:
-            self._expire(conn, ts)
-            pending = conn.execute(
-                "SELECT id FROM messages WHERE recipient=? AND state IN ('queued', 'needs-review') "
-                "AND kind != 'status' LIMIT 1",
-                (recipient,),
-            ).fetchone()
+        with self.storage.write() as tx:
+            tx.expire(ts)
+            pending = tx.pending_wake(recipient)
             if pending is None:
                 return None
-            prev = conn.execute("SELECT * FROM wakes WHERE recipient=?", (recipient,)).fetchone()
+            prev = tx.wake(recipient)
             if prev is not None and (not retry or prev["state"] not in ("wake-failed", "uncertain")):
                 return None
             token = str(uuid.uuid4())
-            conn.execute(
-                """
-                INSERT INTO wakes(recipient, token, state, updated)
-                VALUES (?, ?, 'reserved', ?)
-                ON CONFLICT(recipient) DO UPDATE SET
-                    token=excluded.token,
-                    state='reserved',
-                    transport=NULL,
-                    native_id=NULL,
-                    updated=excluded.updated,
-                    error=NULL
-                """,
-                (recipient, token, ts),
-            )
+            tx.reserve(recipient, token, ts)
             return token
 
     def finish_wake(
@@ -1049,19 +666,15 @@ class SessionBridge:
     ) -> None:
         ts = _now_ms(now)
         state = "uncertain" if uncertain else ("wake-failed" if error else "wake-pending")
-        with self._transaction() as conn:
-            conn.execute(
-                "UPDATE wakes SET state=?, transport=?, native_id=?, error=?, updated=? "
-                "WHERE recipient=? AND token=?",
-                (state, transport, native_id, error, ts, recipient, token),
-            )
+        with self.storage.write() as tx:
+            tx.finish(recipient, token, state, transport, native_id, error, ts)
 
     def observe_wake(self, recipient: str, prompt: str) -> bool:
         if not isinstance(prompt, str):
             return False
-        with self._transaction() as conn:
-            row = conn.execute("SELECT token FROM wakes WHERE recipient=?", (recipient,)).fetchone()
+        with self.storage.write() as tx:
+            row = tx.wake(recipient)
             if row is not None and prompt.startswith(f"BRIDGE-WAKE:{row['token']};"):
-                conn.execute("DELETE FROM wakes WHERE recipient=? AND token=?", (recipient, row["token"]))
+                tx.remove_wake(recipient, row["token"])
                 return True
         return False
