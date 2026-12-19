@@ -189,6 +189,36 @@ class SQLiteTransaction:
             tuple(params),
         ).fetchall()
 
+    def monitor(self, ts: int) -> dict[str, Any]:
+        # Match the external dashboard's TTL filter, including sticky STOP.
+        active = """active_stop = 1 OR (
+            state IN ('queued', 'offered', 'needs-review')
+            AND (expires IS NULL OR expires > ?)
+        )"""
+        total, stops = self.conn.execute(
+            f"SELECT COUNT(*), COUNT(CASE WHEN active_stop=1 THEN 1 END) FROM messages WHERE {active}",
+            (ts,),
+        ).fetchone()
+        live = self.conn.execute(
+            "SELECT COUNT(*) FROM sessions WHERE ? - last_seen <= ttl_sec * 1000", (ts,),
+        ).fetchone()[0]
+        pairs = self.conn.execute(
+            f"""SELECT sender, recipient, state, COUNT(*) AS cnt FROM messages WHERE {active}
+                GROUP BY sender, recipient, state
+                ORDER BY cnt DESC, sender, recipient, state LIMIT 10""", (ts,),
+        ).fetchall()
+        items = self.conn.execute(
+            f"""SELECT substr(id, 1, 8) AS id, sender, recipient, kind, state, active_stop,
+                       substr(COALESCE(NULLIF(summary, ''), 'без темы'), 1, 90) AS summary
+                FROM messages WHERE {active}
+                ORDER BY active_stop DESC, priority DESC, seq DESC LIMIT 10""", (ts,),
+        ).fetchall()
+        return {
+            "total": total, "stops": stops, "live_sessions": live,
+            "by_pair": [dict(row) for row in pairs],
+            "items": [dict(row, active_stop=bool(row["active_stop"])) for row in items],
+        }
+
     def wake_metadata(self, rcpt: str) -> Row | None:
         return self.conn.execute(
             "SELECT state, transport, native_id, updated, error FROM wakes WHERE recipient=?",

@@ -587,6 +587,12 @@ class SessionBridge:
             "cancelled_ids": ids,
         }
 
+    def monitor(self, *, now: int | None = None) -> dict[str, Any]:
+        with self.storage.read() as reader:
+            if reader is None:
+                raise BridgeError("ERROR: Bridge storage unavailable")
+            return reader.monitor(_now_ms(now))
+
     def active_stops(self, recipient: str) -> list[dict[str, Any]]:
         if not _IDENT_RE.fullmatch(recipient or ""):
             raise BridgeError("некорректный recipient")

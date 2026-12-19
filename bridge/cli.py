@@ -11,6 +11,7 @@ import sys
 from .client import BridgeClient, open_bridge
 from .ext_adapter import pull_from_oneam_bridge, push_to_oneam_bridge
 from .http_transport import (
+    BridgeRemoteConfig,
     DEFAULT_HTTP_HOST,
     DEFAULT_HTTP_PORT,
     RemoteSessionBridge,
@@ -175,6 +176,19 @@ def cmd_cancel(args: argparse.Namespace) -> int:
     except (BridgeError, OSError) as err:
         return _fail(err, as_json=args.json)
     return _emit(record, as_json=args.json)
+
+
+def cmd_monitor(args: argparse.Namespace) -> int:
+    # Never inherit the shared Bridge token or open a local store.
+    url = os.environ.get("ONEAM_MONITOR_URL", "").strip()
+    token = os.environ.get("ONEAM_MONITOR_TOKEN", "").strip()
+    try:
+        if not url or not token:
+            raise BridgeError("ERROR: configure ONEAM_MONITOR_URL and ONEAM_MONITOR_TOKEN")
+        client = RemoteSessionBridge(BridgeRemoteConfig(url=url, token=token, timeout_sec=3))
+        return _emit(client.monitor(), as_json=args.json)
+    except BridgeError as exc:
+        return _fail(exc, as_json=args.json)
 
 
 def cmd_health(args: argparse.Namespace) -> int:
@@ -348,6 +362,10 @@ def register_bridge_subparser(subparsers: argparse._SubParsersAction) -> None:
     cnc.add_argument("--to", help="фильтр получателя (для массовой отмены по --sender)")
     cnc.add_argument("--reason", help="причина отмены (обязательна для --id; для --sender по умолчанию 'bulk cancel')")
     cnc.set_defaults(run=cmd_cancel)
+
+    monitor = bridge_sub.add_parser("monitor", help="сводка очереди через HTTP с отдельным правом monitor")
+    monitor.add_argument("--json", action="store_true")
+    monitor.set_defaults(run=cmd_monitor)
 
     hlth = bridge_sub.add_parser("health", help="проверить доступность локального или удалённого HTTP bridge")
     _add_db_and_json(hlth)

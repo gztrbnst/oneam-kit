@@ -3,6 +3,9 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import json
+import os
+import subprocess
+import sys
 import sqlite3
 import tempfile
 from threading import Barrier, Thread
@@ -153,6 +156,7 @@ class HttpContract(BridgeContract, unittest.TestCase):
             "worker-client": {"token": token, "grants": {
                 "read": ["worker"], "deliver": ["worker"], "wake": ["worker"], "send": ["sender"],
             }},
+            "dashboard": {"token": "monitor-only", "grants": {"monitor": ["*"]}},
             "reader": {"token": "read-only", "grants": {"read": ["worker"]}},
             "other": {"token": "other-client", "grants": {
                 "read": ["other"], "deliver": ["other"], "wake": ["other"], "send": ["other"],
@@ -208,6 +212,62 @@ class HttpContract(BridgeContract, unittest.TestCase):
         self.assertEqual(self.pending()[0]["state"], "offered")
         with self.assertRaisesRegex(BridgeError, "401"):
             RemoteSessionBridge(url=self.client.base_url, token="unknown").offer("worker")
+
+    def test_monitor_scope_and_snapshot(self):
+        monitor = RemoteSessionBridge(url=self.client.base_url, token="monitor-only")
+        with self.assertRaisesRegex(BridgeError, "503"):
+            monitor.monitor()
+        self.owner.register_session("live")
+        self.owner.register_session("stale", ttl_sec=1, now=1)
+        self.send(message="private", summary="x" * 100)
+        self.send(expires_at="2000-01-01T00:00:00Z")
+        stop = self.send(message="private STOP body", kind="stop", summary="halt")
+        self.client.offer("worker")
+        for index in range(201):
+            self.send(idempotency_key=f"monitor-{index}", summary="x" * 100)
+        with patch.object(SessionBridge, "offer", side_effect=AssertionError), \
+                patch.object(SessionBridge, "acknowledge", side_effect=AssertionError):
+            data = monitor.monitor()
+        self.assertEqual(data, self.owner.monitor())
+        self.assertEqual((data["total"], data["stops"], data["live_sessions"]), (203, 1, 1))
+        self.assertEqual(len(data["items"]), 10)
+        self.assertEqual(data["items"][0]["id"], stop["id"][:8])
+        self.assertEqual(data["items"][0]["summary"], "halt")
+        self.assertEqual(len(data["items"][1]["summary"]), 90)
+        self.assertNotIn("private", str(data))
+        self.assertEqual(sum(pair["cnt"] for pair in data["by_pair"]), 203)
+        for action in (lambda: monitor.offer("worker"), lambda: monitor.status("worker"),
+                       lambda: monitor.acknowledge("worker", stop["id"]), monitor.list_sessions,
+                       lambda: monitor.enqueue(sender="sender", recipient="worker", message="no"),
+                       lambda: monitor.reserve_wake("worker"), self.client.monitor):
+            with self.assertRaisesRegex(BridgeError, "403"):
+                action()
+
+    def test_monitor_cli_requires_separate_credentials(self):
+        self.send()
+        cli = Path(__file__).resolve().parents[1] / "bin/oneam"
+        env = dict(os.environ, ONEAM_MONITOR_URL=self.client.base_url,
+                   ONEAM_BRIDGE_TOKEN="monitor-only", ONEAM_BRIDGE_DB=str(self.path / "blocked"))
+        for token, code in (("", 1), ("wrong", 1), ("monitor-only", 0)):
+            with self.subTest(code=code):
+                result = subprocess.run(
+                    [sys.executable, str(cli), "bridge", "monitor", "--json"],
+                    env=dict(env, ONEAM_MONITOR_TOKEN=token),
+                    text=True, encoding="utf-8", capture_output=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, code, result.stderr)
+                data = json.loads(result.stdout)
+                if code:
+                    self.assertIn("ERROR", data["error"])
+                    self.assertNotIn("total", data)
+                else:
+                    self.assertEqual(data["total"], 1)
+
+    def test_monitor_rejects_malformed_result(self):
+        monitor = RemoteSessionBridge(url=self.client.base_url, token="monitor-only")
+        for payload in ({}, {"total": 1, "stops": 0, "live_sessions": 0, "items": [], "by_pair": []}):
+            with patch.object(monitor, "_request", return_value=payload), self.assertRaises(BridgeError):
+                monitor.monitor()
 
     def test_invalid_policy(self):
         path = self.path.with_suffix(".bad")

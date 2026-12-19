@@ -42,6 +42,9 @@ def load_clients(path: Path) -> tuple[Client, ...]:
                 raise ValueError
             clean = {}
             for action, addresses in grants.items():
+                if action == "monitor" and addresses == ["*"]:
+                    clean[action] = frozenset({"*"})
+                    continue
                 if action not in {"read", "send", "deliver", "wake", "register"} or not isinstance(addresses, list):
                     raise ValueError
                 if not all(isinstance(a, str) and _IDENT_RE.fullmatch(a) for a in addresses):

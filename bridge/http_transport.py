@@ -8,6 +8,7 @@ from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import sqlite3
 from pathlib import Path
 import re
 from typing import Any, Mapping
@@ -234,8 +235,6 @@ class RemoteSessionBridge:
                 url = f"{url}?{urlencode(filtered)}"
 
         headers = {"Accept": "application/json"}
-        if self.token:
-            headers["Authorization"] = f"Bearer {self.token}"
 
         data: bytes | None = None
         if body is not None:
@@ -244,6 +243,8 @@ class RemoteSessionBridge:
 
         try:
             req = Request(url, data=data, headers=headers, method=method)
+            if self.token:
+                req.add_unredirected_header("Authorization", f"Bearer {self.token}")
             with urlopen(req, timeout=self.timeout_sec) as resp:
                 response = json.loads(resp.read().decode("utf-8"))
         except HTTPError as exc:
@@ -254,6 +255,31 @@ class RemoteSessionBridge:
         if not isinstance(response, dict) or response.get("ok") is False or "error" in response:
             raise BridgeError("ERROR: отказ HTTP Bridge")
         return response
+
+    def monitor(self) -> dict[str, Any]:
+        data = self._request("GET", "/v1/monitor")
+        counts = {"total", "stops", "live_sessions"}
+        invalid = BridgeError("ERROR: invalid Bridge monitor response")
+        if set(data) != counts | {"by_pair", "items"} or any(
+            type(data[k]) is not int or data[k] < 0 for k in counts
+        ):
+            raise invalid
+        items, pairs = _rows(data, "items"), _rows(data, "by_pair")
+        if (len(items) != min(data["total"], 10) or data["stops"] > data["total"]
+                or len(pairs) > 10 or bool(pairs) != bool(items)):
+            raise invalid
+        for group, extra, fields in (
+            (pairs, "cnt", {"sender", "recipient", "state"}),
+            (items, "active_stop", {"id", "sender", "recipient", "kind", "state", "summary"}),
+        ):
+            for row in group:
+                if set(row) != fields | {extra} or any(not isinstance(row[k], str) for k in fields):
+                    raise invalid
+        if any(type(r["cnt"]) is not int or r["cnt"] <= 0 for r in pairs):
+            raise invalid
+        if any(type(r["active_stop"]) is not bool or len(r["id"]) > 8 or len(r["summary"]) > 90 for r in items):
+            raise invalid
+        return data
 
     def health(self) -> dict[str, Any]:
         payload = self._request("GET", "/health")
@@ -528,6 +554,18 @@ def serve_bridge(
                 return
 
             if not self._require_auth():
+                return
+
+            if route == "/v1/monitor":
+                if not self.client or "*" not in self.client.grants.get("monitor", ()):
+                    self._send_json(403, {"ok": False})
+                    return
+                try:
+                    snapshot = bridge.monitor()
+                except (BridgeError, sqlite3.Error, OSError):
+                    self._send_json(503, {"ok": False})
+                    return
+                self._send_json(200, snapshot)
                 return
 
             if self.client:
