@@ -8,7 +8,8 @@ from pathlib import Path
 import sys
 from typing import Any
 
-from bridge.store import SessionBridge
+from bridge.client import open_bridge
+from bridge.store import BridgeError
 
 from .config import VALID_WEBHOOK_FILTER_MODES, KanbanError, load_config
 from .pii import check_pii
@@ -89,6 +90,13 @@ def _run_safe(args: argparse.Namespace, fn) -> int:
     as_json = bool(getattr(args, "json", False))
     try:
         return fn()
+    except BridgeError:
+        message = "ERROR: Bridge unavailable"
+        if as_json:
+            print(json.dumps({"ok": False, "error": message}))
+        else:
+            print(message, file=sys.stderr)
+        return 1
     except KanbanError as exc:
         if as_json:
             print(json.dumps(exc.to_dict(), ensure_ascii=False, indent=2))
@@ -376,7 +384,7 @@ def _cmd_webhook_handle(args: argparse.Namespace) -> int:
         except ValueError as exc:
             raise KanbanError("validation", "webhook payload не является валидным JSON") from exc
 
-        bridge = SessionBridge(db_path=Path(args.db) if args.db else None)
+        bridge = open_bridge(db=Path(args.db) if args.db else None)
         result = handle_webhook_event(
             payload,
             bridge,

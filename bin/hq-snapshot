@@ -24,10 +24,11 @@ for _stream in (sys.stdout, sys.stderr):
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "adapters"))
+from bridge.client import open_bridge
 from bridge.http_transport import (
-    DEFAULT_HTTP_HOST, DEFAULT_HTTP_PORT, PendingFilterUnsupported, RemoteSessionBridge, load_remote_config,
+    DEFAULT_HTTP_HOST, DEFAULT_HTTP_PORT, PendingFilterUnsupported, RemoteSessionBridge,
 )
-from bridge.store import SessionBridge, resolve_agent_id
+from bridge.store import resolve_agent_id
 from handoff import detect_github_repo, issue_labels, issue_order, load_config, workspace_slug
 
 DEFAULT_ROOT = Path.home() / "OneAM"
@@ -107,12 +108,9 @@ def pending_lines(agent_id="rig"):
     canonical = resolve_agent_id(agent_id or "rig")
     source = "config"
     try:
-        remote_cfg = load_remote_config()
-        if not remote_cfg.url and not os.getenv("ONEAM_BRIDGE_DB"):
-            if load_config(Path.home()).get("hq_snapshot_loopback") is True:
-                remote_cfg = load_remote_config(url=f"http://{DEFAULT_HTTP_HOST}:{DEFAULT_HTTP_PORT}")
-        source = "HTTP" if remote_cfg.url else "SQLite"
-        bridge = RemoteSessionBridge(remote_cfg) if remote_cfg.url else SessionBridge(db_path=None)
+        loopback = load_config(Path.home()).get("hq_snapshot_loopback") is True
+        bridge = open_bridge(legacy_url=f"http://{DEFAULT_HTTP_HOST}:{DEFAULT_HTTP_PORT}" if loopback else None)
+        source = "HTTP" if isinstance(bridge, RemoteSessionBridge) else "SQLite"
         try:
             active = bridge.status(None, recipient=canonical, pending_only=True)
             count = f"{len(active)}+" if len(active) == 200 else str(len(active))

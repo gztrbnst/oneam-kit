@@ -333,88 +333,24 @@ def resolve_bridge_inbox(workspace, config=None, root=None):
         return None
     limit = positive_int(config, "session_bridge_limit", 5)
 
-    explicit_db = os.environ.get("ONEAM_BRIDGE_DB")
-    shown = []
-    more = False
-
-    if not explicit_db:
-        _ensure_repo_on_path()
-        try:
-            from bridge.http_transport import RemoteSessionBridge, load_remote_config
-
-            timeout = min(positive_int(config, "session_bridge_timeout_sec", 2), 4)
-            remote_cfg = load_remote_config(home=home, timeout_sec=float(timeout))
-            if remote_cfg.url:
-                items, more = RemoteSessionBridge(remote_cfg).peek_inbox(recipients, limit=limit)
-                if not items:
-                    return None
-                shown = [
-                    (
-                        item.get("id", ""),
-                        item.get("sender", ""),
-                        item.get("recipient", ""),
-                        item.get("kind", "task"),
-                        item.get("summary", ""),
-                        item.get("state", "queued"),
-                        1 if item.get("active_stop") else 0,
-                    )
-                    for item in items
-                ]
-                lines = [f"OneAM Bridge · входящих {len(shown)}{'+' if more else ''}:"]
-                for msg_id, sender, recipient, kind, summary, state, active_stop in shown:
-                    tag = "STOP" if active_stop else kind
-                    lines.append(
-                        f"- [{tag}] {msg_id} ({sender} → {recipient}, {state}): {compact(summary, 90)}"
-                    )
-                lines.append("Обработка: oneam bridge offer --to <name> && oneam bridge ack --to <name> --id <id>")
-                return bounded_lines(lines, BRIDGE_MAX_BYTES)
-        except Exception:
-            return None
-
-    if explicit_db:
-        db_path = Path(explicit_db).expanduser()
-    elif os.environ.get("ONEAM_BRIDGE_DIR"):
-        db_path = Path(os.environ["ONEAM_BRIDGE_DIR"]).expanduser() / "session-bridge.sqlite"
-    else:
-        db_path = home / ".local/share/oneam/bridge/session-bridge.sqlite"
-    if not db_path.is_file():
-        return None
-
-    now_ms = int(time.time() * 1000)
-
+    _ensure_repo_on_path()
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
-        try:
-            placeholders = ",".join("?" for _ in recipients)
-            rows = conn.execute(
-                f"""
-                SELECT id, sender, recipient, kind, summary, state, active_stop
-                FROM messages
-                WHERE recipient IN ({placeholders})
-                  AND (
-                      active_stop = 1
-                      OR (state IN ('queued', 'offered') AND (expires IS NULL OR expires > ?))
-                  )
-                ORDER BY active_stop DESC, priority DESC, seq ASC
-                LIMIT ?
-                """,
-                (*recipients, now_ms, limit + 1),
-            ).fetchall()
-        finally:
-            conn.close()
-    except (OSError, sqlite3.Error):
+        from bridge.client import open_bridge
+
+        timeout = min(positive_int(config, "session_bridge_timeout_sec", 2), 4)
+        bridge = open_bridge(home=home, timeout_sec=float(timeout))
+        items, more = bridge.peek_inbox(recipients, limit=limit)
+    except (ImportError, ValueError, OSError, sqlite3.Error):
+        return "OneAM Bridge · ERROR: входящие недоступны"
+    if not items:
         return None
 
-    if not rows:
-        return None
-
-    more = len(rows) > limit
-    shown = rows[:limit]
-    lines = [f"OneAM Bridge · входящих {len(shown)}{'+' if more else ''}:"]
-    for msg_id, sender, recipient, kind, summary, state, active_stop in shown:
-        tag = "STOP" if active_stop else kind
+    lines = [f"OneAM Bridge · входящих {len(items)}{'+' if more else ''}:"]
+    for item in items:
+        tag = "STOP" if item.get("active_stop") else item.get("kind", "task")
         lines.append(
-            f"- [{tag}] {msg_id} ({sender} → {recipient}, {state}): {compact(summary, 90)}"
+            f"- [{tag}] {item.get('id', '')} ({item.get('sender', '')} → {item.get('recipient', '')}, "
+            f"{item.get('state', 'queued')}): {compact(item.get('summary', ''), 90)}"
         )
     lines.append("Обработка: oneam bridge offer --to <name> && oneam bridge ack --to <name> --id <id>")
     return bounded_lines(lines, BRIDGE_MAX_BYTES)

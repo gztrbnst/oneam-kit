@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -198,11 +198,12 @@ class BridgeError(ValueError):
     """Validation or protocol error in session-bridge."""
 
 
-def default_db_path(home: Path | None = None) -> Path:
-    explicit = os.environ.get("ONEAM_BRIDGE_DB")
+def default_db_path(home: Path | None = None, *, env: Mapping[str, str] | None = None) -> Path:
+    source = os.environ if env is None else env
+    explicit = source.get("ONEAM_BRIDGE_DB")
     if explicit:
         return Path(explicit).expanduser()
-    bridge_dir = os.environ.get("ONEAM_BRIDGE_DIR")
+    bridge_dir = source.get("ONEAM_BRIDGE_DIR")
     if bridge_dir:
         return Path(bridge_dir).expanduser() / "session-bridge.sqlite"
     base = (home or Path.home()).expanduser()
@@ -964,7 +965,15 @@ class SessionBridge:
             raise BridgeError("limit должен быть положительным целым")
         ts = _now_ms(now)
         placeholders = ",".join("?" for _ in cleaned)
-        with self._transaction() as conn:
+        try:
+            self.db_path.stat()
+        except FileNotFoundError:
+            return [], False
+        uri = self.db_path.absolute().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=1.0)) as conn:
+            conn.row_factory = sqlite3.Row
+            if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+                raise BridgeError("unsupported Bridge schema for read-only inbox")
             rows = conn.execute(
                 f"""
                 SELECT id, sender, recipient, kind, summary, state, active_stop

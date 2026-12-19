@@ -14,9 +14,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT / "adapters") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "adapters"))
 
+from bridge.client import open_bridge  # noqa: E402
 from bridge.store import (  # noqa: E402
     BridgeError,
-    SessionBridge,
     load_known_agents,
     resolve_agent_id,
 )
@@ -57,7 +57,7 @@ class McpVaultContext:
     vault_root: Path
     personal_dir: Path
     inbox_dir: Path
-    bridge_db: Path
+    bridge_db: Path | None
     env: Mapping[str, str]
     kanban_factory: Callable[[], Any] | None = None
     handoff_merger: Callable[[str], dict[str, Any]] | None = None
@@ -88,17 +88,12 @@ class McpVaultContext:
             if inbox_dir is not None
             else default_inbox_dir(home=base_home, env=env_map)
         )
-        resolved_db = (
-            bridge_db.expanduser()
-            if bridge_db is not None
-            else (base_home / ".local/share/oneam/bridge/session-bridge.sqlite")
-        )
         return cls(
             home=base_home,
             vault_root=resolved_root,
             personal_dir=personal_dir,
             inbox_dir=resolved_inbox,
-            bridge_db=resolved_db,
+            bridge_db=bridge_db.expanduser() if bridge_db is not None else None,
             env=env_map,
             kanban_factory=kanban_factory,
             handoff_merger=handoff_merger,
@@ -479,8 +474,8 @@ def tool_bridge_send(ctx: McpVaultContext, args: Mapping[str, Any]) -> dict[str,
         except (TypeError, ValueError) as exc:
             raise McpToolError("invalid-revision", "revision должен быть целым числом >= 1") from exc
 
-    bridge = SessionBridge(ctx.bridge_db)
     try:
+        bridge = open_bridge(db=ctx.bridge_db, home=ctx.home, env=ctx.env)
         sent = bridge.enqueue(
             sender=sender,
             recipient=recipient,
@@ -534,8 +529,8 @@ def tool_bridge_inbox(ctx: McpVaultContext, args: Mapping[str, Any]) -> dict[str
     except (TypeError, ValueError) as exc:
         raise McpToolError("invalid-limit", "limit должен быть целым числом") from exc
 
-    bridge = SessionBridge(ctx.bridge_db)
     try:
+        bridge = open_bridge(db=ctx.bridge_db, home=ctx.home, env=ctx.env)
         if mode == "offer":
             raw_messages = bridge.offer(recipient, sender=sender, limit=limit)
         else:
@@ -597,8 +592,8 @@ def tool_bridge_ack(ctx: McpVaultContext, args: Mapping[str, Any]) -> dict[str, 
     if notes:
         evidence["notes"] = notes
 
-    bridge = SessionBridge(ctx.bridge_db)
     try:
+        bridge = open_bridge(db=ctx.bridge_db, home=ctx.home, env=ctx.env)
         acked = bridge.acknowledge(recipient, message_id, evidence=evidence)
     except BridgeError as exc:
         raise McpToolError("bridge-error", str(exc)) from exc
@@ -634,8 +629,8 @@ def tool_bridge_verify(ctx: McpVaultContext, args: Mapping[str, Any]) -> dict[st
     gdrive_url = redact_text(str(args.get("gdrive_url") or "").strip())[:500]
     ack_original = bool(args.get("ack_original", True))
 
-    bridge = SessionBridge(ctx.bridge_db)
     try:
+        bridge = open_bridge(db=ctx.bridge_db, home=ctx.home, env=ctx.env)
         matches = bridge.status(recipient, message_id=message_id)
     except BridgeError as exc:
         raise McpToolError("bridge-error", str(exc)) from exc

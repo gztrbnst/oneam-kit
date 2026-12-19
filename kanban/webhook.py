@@ -11,7 +11,8 @@ from pathlib import Path
 import re
 from typing import Any
 
-from bridge.store import MAX_MESSAGE_LENGTH, SessionBridge
+from bridge.client import BridgeClient, open_bridge
+from bridge.store import BridgeError, MAX_MESSAGE_LENGTH
 
 from .config import (
     DEFAULT_NEEDS_HUMAN_LABEL,
@@ -83,7 +84,7 @@ def _extract_labels(task: dict[str, Any]) -> list[str]:
 
 def handle_webhook_event(
     payload: dict[str, Any],
-    bridge: SessionBridge,
+    bridge: BridgeClient,
     *,
     default_recipient: str = "coordinator",
     sender: str = "kanban-webhook",
@@ -226,7 +227,7 @@ def serve_webhook(
             "config-error",
             "для прослушивания webhook вне loopback требуется ONEAM_KANBAN_WEBHOOK_SECRET",
         )
-    bridge = SessionBridge(db_path=db_path)
+    bridge = open_bridge(db=db_path)
 
     class _Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -274,6 +275,9 @@ def serve_webhook(
                     filter_mode=filter_mode,
                     ttl_sec=ttl_sec,
                 )
+            except BridgeError:
+                self._send_json(503, {"ok": False, "error": "ERROR: Bridge unavailable"})
+                return
             except KanbanError as exc:
                 self._send_json(400, exc.to_dict())
                 return

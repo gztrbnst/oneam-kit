@@ -633,10 +633,10 @@ class SessionBridgeHttpTests(unittest.TestCase):
             self.assertIn("Тест HTTP inbox", text)
             self.assertIn("hub-node → worker-node", text)
 
-            # Unreachable bridge fails open (returns None)
+            # Outage must remain distinguishable from an empty inbox.
             os.environ["ONEAM_BRIDGE_URL"] = "http://127.0.0.1:1"
-            self.assertIsNone(
-                handoff_mod.resolve_bridge_inbox(fake_home, config={"session_bridge": True, "session_bridge_timeout_sec": 1}, root=fake_home)
+            self.assertIn(
+                "ERROR", handoff_mod.resolve_bridge_inbox(fake_home, config={"session_bridge": True, "session_bridge_timeout_sec": 1}, root=fake_home)
             )
         finally:
             for k, v in old_env.items():
