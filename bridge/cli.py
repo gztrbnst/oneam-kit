@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import sys
 
+from .client import BridgeClient, open_bridge
 from .ext_adapter import pull_from_oneam_bridge, push_to_oneam_bridge
 from .http_transport import (
     DEFAULT_HTTP_HOST,
@@ -24,22 +25,13 @@ from .store import (
     VALID_HARNESSES,
     VALID_KINDS,
     BridgeError,
-    SessionBridge,
     default_db_path,
     format_delivery_context,
 )
 
 
-def _open_bridge(args: argparse.Namespace) -> SessionBridge | RemoteSessionBridge:
-    if getattr(args, "db", None) is not None:
-        return SessionBridge(db_path=args.db)
-    remote_cfg = load_remote_config(
-        url=getattr(args, "url", None),
-        token=getattr(args, "token", None),
-    )
-    if remote_cfg.url:
-        return RemoteSessionBridge(remote_cfg)
-    return SessionBridge(db_path=None)
+def _open_bridge(args: argparse.Namespace) -> BridgeClient:
+    return open_bridge(db=args.db, url=args.url, token=args.token)
 
 
 def _emit(payload: object, *, as_json: bool) -> int:

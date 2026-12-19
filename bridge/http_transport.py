@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hmac
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -74,22 +75,27 @@ def parse_env_file(path: Path) -> dict[str, str]:
     return values
 
 
-def _read_config_json(home: Path) -> dict[str, Any]:
+def _read_config_json(home: Path, *, strict: bool = False) -> dict[str, Any]:
     path = home / ".config/oneam/config.json"
     if not path.is_file():
         return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
+        if not isinstance(data, dict):
+            raise ValueError
+        return data
     except (OSError, ValueError):
+        if strict:
+            raise BridgeError("ERROR: не удалось прочитать конфигурацию Bridge") from None
         return {}
 
 
 @dataclass(frozen=True)
 class BridgeRemoteConfig:
     url: str = ""
-    token: str | None = None
+    token: str | None = field(default=None, repr=False)
     timeout_sec: float = DEFAULT_HTTP_TIMEOUT_SEC
+    mode: str = ""
 
     def safe_dict(self) -> dict[str, Any]:
         return {
@@ -106,11 +112,22 @@ def load_remote_config(
     timeout_sec: float | None = None,
     home: Path | None = None,
     env: Mapping[str, str] | None = None,
+    strict: bool = False,
 ) -> BridgeRemoteConfig:
     base_home = (home or Path.home()).expanduser()
     env_map = env if env is not None else os.environ
     file_env = parse_env_file(base_home / ".config/oneam/bridge.env")
-    cfg_json = _read_config_json(base_home)
+    cfg_json = _read_config_json(base_home, strict=strict)
+    mode = (
+        env_map.get("ONEAM_BRIDGE_MODE", "").strip()
+        or file_env.get("ONEAM_BRIDGE_MODE", "").strip()
+        or cfg_json.get("bridge_mode", "")
+    )
+    if strict and not url and mode != "local" and "bridge_url" in cfg_json:
+        if not isinstance(cfg_json["bridge_url"], str) and not (
+            env_map.get("ONEAM_BRIDGE_URL") or file_env.get("ONEAM_BRIDGE_URL")
+        ):
+            raise BridgeError("ERROR: некорректный bridge_url")
 
     resolved_url = (
         url
@@ -147,6 +164,7 @@ def load_remote_config(
         url=resolved_url,
         token=resolved_token,
         timeout_sec=resolved_timeout,
+        mode=mode,
     )
 
 
@@ -164,10 +182,20 @@ def verify_bearer_token(header: str | None, expected: str | None) -> bool:
 
 def _validate_http_url(url: str) -> str:
     cleaned = (url or "").strip().rstrip("/")
-    parts = urlsplit(cleaned)
-    if parts.scheme not in ("http", "https") or not parts.netloc:
-        raise BridgeError("некорректный URL удалённого bridge (ожидается http:// или https://)")
-    return cleaned
+    try:
+        parts = urlsplit(cleaned)
+        if parts.scheme in ("http", "https") and parts.hostname and parts.port != 0:
+            return cleaned
+    except ValueError:
+        pass
+    raise BridgeError("ERROR: некорректный URL Bridge")
+
+
+def _rows(payload: Any, key: str) -> list[dict[str, Any]]:
+    rows = payload.get(key) if isinstance(payload, dict) else None
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise BridgeError("ERROR: некорректный список в ответе HTTP Bridge")
+    return rows
 
 
 class PendingFilterUnsupported(BridgeError):
@@ -213,40 +241,23 @@ class RemoteSessionBridge:
             data = json.dumps(body, ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json; charset=utf-8"
 
-        req = Request(url, data=data, headers=headers, method=method)
         try:
+            req = Request(url, data=data, headers=headers, method=method)
             with urlopen(req, timeout=self.timeout_sec) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
+                response = json.loads(resp.read().decode("utf-8"))
         except HTTPError as exc:
-            detail = ""
-            try:
-                with exc:
-                    err_raw = exc.read().decode("utf-8", errors="replace")
-                parsed = json.loads(err_raw) if err_raw else {}
-                if isinstance(parsed, dict) and parsed.get("error"):
-                    detail = str(parsed["error"])
-                else:
-                    detail = err_raw
-            except Exception:
-                detail = str(exc.reason or exc.code)
-            raise BridgeError(
-                f"удалённый bridge вернул HTTP {exc.code}: {sanitize_detail(detail)}"
-            ) from exc
-        except (URLError, TimeoutError, OSError) as exc:
-            raise BridgeError(
-                f"не удалось подключиться к удалённому bridge ({strip_url_credentials(self.base_url)}): "
-                f"{sanitize_detail(str(exc))}"
-            ) from exc
-
-        try:
-            return json.loads(raw) if raw else {}
-        except ValueError as exc:
-            raise BridgeError("удалённый bridge вернул невалидный JSON") from exc
+            exc.close()
+            raise BridgeError(f"ERROR: Bridge HTTP {exc.code}") from None
+        except (URLError, OSError, ValueError, HTTPException):
+            raise BridgeError("ERROR: HTTP Bridge недоступен или вернул некорректный ответ") from None
+        if not isinstance(response, dict) or response.get("ok") is False or "error" in response:
+            raise BridgeError("ERROR: отказ HTTP Bridge")
+        return response
 
     def health(self) -> dict[str, Any]:
         payload = self._request("GET", "/health")
-        if not isinstance(payload, dict):
-            raise BridgeError("некорректный ответ /health")
+        if not isinstance(payload, dict) or payload.get("ok") is not True:
+            raise BridgeError("ERROR: некорректный ответ /health")
         return payload
 
     def register_session(
@@ -276,8 +287,7 @@ class RemoteSessionBridge:
 
     def list_sessions(self, *, include_stale: bool = False, now: int | None = None) -> list[dict[str, Any]]:
         payload = self._request("GET", "/v1/sessions", query={"all": "1" if include_stale else "0"})
-        sessions = payload.get("sessions") if isinstance(payload, dict) else None
-        return sessions if isinstance(sessions, list) else []
+        return _rows(payload, "sessions")
 
     def enqueue(
         self,
@@ -325,8 +335,7 @@ class RemoteSessionBridge:
             "/v1/messages/offer",
             body=body,
         )
-        messages = payload.get("messages") if isinstance(payload, dict) else None
-        return messages if isinstance(messages, list) else []
+        return _rows(payload, "messages")
 
     def acknowledge(
         self,
@@ -348,8 +357,7 @@ class RemoteSessionBridge:
 
     def active_stops(self, recipient: str) -> list[dict[str, Any]]:
         payload = self._request("GET", "/v1/stops", query={"recipient": recipient})
-        stops = payload.get("stops") if isinstance(payload, dict) else None
-        return stops if isinstance(stops, list) else []
+        return _rows(payload, "stops")
 
     def status(
         self,
@@ -366,10 +374,10 @@ class RemoteSessionBridge:
             query={"actor": actor, "recipient": recipient, "id": message_id,
                    "pending_only": "1" if pending_only else None},
         )
-        messages = payload.get("messages") if isinstance(payload, dict) else None
-        if pending_only and (not isinstance(messages, list) or payload.get("pending_only") is not True):
+        messages = _rows(payload, "messages")
+        if pending_only and payload.get("pending_only") is not True:
             raise PendingFilterUnsupported("HTTP bridge does not support pending_only")
-        return messages if isinstance(messages, list) else []
+        return messages
 
     def cancel(
         self,
@@ -413,11 +421,10 @@ class RemoteSessionBridge:
             "/v1/inbox",
             query={"recipients": ",".join(cleaned), "limit": str(limit)},
         )
-        if not isinstance(payload, dict):
-            return [], False
-        messages = payload.get("messages")
-        has_more = bool(payload.get("has_more"))
-        return (messages if isinstance(messages, list) else []), has_more
+        messages = _rows(payload, "messages")
+        if not isinstance(payload.get("has_more"), bool):
+            raise BridgeError("ERROR: отсутствует признак has_more")
+        return messages, payload["has_more"]
 
 
 def serve_bridge(
