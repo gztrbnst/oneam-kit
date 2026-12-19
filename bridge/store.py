@@ -309,8 +309,21 @@ class SessionBridge:
         conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         try:
+            # Concurrent first opens can return SQLITE_BUSY while enabling WAL
+            # without waiting for busy_timeout. Never replay a transaction.
+            deadline = time.monotonic() + 5.0
             for pragma in _PRAGMAS:
-                conn.execute(pragma)
+                while True:
+                    try:
+                        conn.execute(pragma)
+                        break
+                    except sqlite3.OperationalError as exc:
+                        # Python 3.10 lacks sqlite_errorcode.
+                        code = getattr(exc, "sqlite_errorcode", None)
+                        busy = str(exc) == "database is locked" if code is None else code == sqlite3.SQLITE_BUSY
+                        if not busy or time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.01)
             self._ensure_schema(conn)
             conn.execute("BEGIN IMMEDIATE")
             try:

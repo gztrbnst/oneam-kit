@@ -220,7 +220,8 @@ class RemoteSessionBridge:
         except HTTPError as exc:
             detail = ""
             try:
-                err_raw = exc.read().decode("utf-8", errors="replace")
+                with exc:
+                    err_raw = exc.read().decode("utf-8", errors="replace")
                 parsed = json.loads(err_raw) if err_raw else {}
                 if isinstance(parsed, dict) and parsed.get("error"):
                     detail = str(parsed["error"])
