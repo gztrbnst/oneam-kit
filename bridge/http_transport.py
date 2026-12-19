@@ -170,6 +170,10 @@ def _validate_http_url(url: str) -> str:
     return cleaned
 
 
+class PendingFilterUnsupported(BridgeError):
+    """Server predates filtering before the history limit."""
+
+
 class RemoteSessionBridge:
     """HTTP client implementing the SessionBridge interface against a remote `oneam bridge serve`."""
 
@@ -352,14 +356,18 @@ class RemoteSessionBridge:
         *,
         recipient: str | None = None,
         message_id: str | None = None,
+        pending_only: bool = False,
         now: int | None = None,
     ) -> list[dict[str, Any]]:
         payload = self._request(
             "GET",
             "/v1/messages/status",
-            query={"actor": actor, "recipient": recipient, "id": message_id},
+            query={"actor": actor, "recipient": recipient, "id": message_id,
+                   "pending_only": "1" if pending_only else None},
         )
         messages = payload.get("messages") if isinstance(payload, dict) else None
+        if pending_only and (not isinstance(messages, list) or payload.get("pending_only") is not True):
+            raise PendingFilterUnsupported("HTTP bridge does not support pending_only")
         return messages if isinstance(messages, list) else []
 
     def cancel(
@@ -489,8 +497,9 @@ def serve_bridge(
                     actor = qs.get("actor", [None])[0]
                     recipient = qs.get("recipient", [None])[0]
                     msg_id = qs.get("id", [None])[0]
-                    rows = bridge.status(actor, recipient=recipient, message_id=msg_id)
-                    self._send_json(200, {"messages": rows})
+                    pending = qs.get("pending_only", [""])[0] == "1"
+                    rows = bridge.status(actor, recipient=recipient, message_id=msg_id, pending_only=pending)
+                    self._send_json(200, {"messages": rows, "pending_only": True} if pending else {"messages": rows})
                     return
                 if route == "/v1/inbox":
                     raw_recipients = qs.get("recipients", [""])[0]

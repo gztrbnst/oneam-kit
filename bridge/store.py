@@ -744,6 +744,7 @@ class SessionBridge:
         *,
         recipient: str | None = None,
         message_id: str | None = None,
+        pending_only: bool = False,
         now: int | None = None,
     ) -> list[dict[str, Any]]:
         if actor is not None and not _IDENT_RE.fullmatch(actor or ""):
@@ -770,12 +771,19 @@ class SessionBridge:
         if message_id is not None:
             clauses.append("id=?")
             params.append(message_id)
+        order = "seq DESC"
+        if pending_only:
+            clauses.append("state IN ('queued', 'offered', 'needs-review')")
+            clauses.append("NOT (state='queued' AND kind='status' AND expires IS NOT NULL AND expires <= ?)")
+            params.append(ts)
+            order = "active_stop DESC, seq ASC"
         where_sql = " AND ".join(clauses)
 
         with self._transaction() as conn:
-            self._expire(conn, ts)
+            if not pending_only:
+                self._expire(conn, ts)
             rows = conn.execute(
-                f"SELECT * FROM messages WHERE {where_sql} ORDER BY seq DESC LIMIT 200",
+                f"SELECT * FROM messages WHERE {where_sql} ORDER BY {order} LIMIT 200",
                 tuple(params),
             ).fetchall()
             wakes_cache: dict[str, dict[str, Any]] = {}
@@ -790,6 +798,10 @@ class SessionBridge:
                     wakes_cache[rcpt] = dict(wrow) if wrow is not None else {"state": "not-requested"}
                 meta = _row_metadata(row)
                 assert meta is not None
+                # Snapshot projects task expiry without changing delivery state.
+                if (pending_only and meta["state"] == "queued" and meta["kind"] == "task"
+                        and meta["expires"] is not None and meta["expires"] <= ts):
+                    meta["state"] = "needs-review"
                 meta["wake"] = wakes_cache[rcpt]
                 results.append(meta)
         return results

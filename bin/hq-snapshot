@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 
@@ -23,8 +24,10 @@ for _stream in (sys.stdout, sys.stderr):
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "adapters"))
-from bridge.http_transport import RemoteSessionBridge, load_remote_config
-from bridge.store import BridgeError, SessionBridge, resolve_agent_id
+from bridge.http_transport import (
+    DEFAULT_HTTP_HOST, DEFAULT_HTTP_PORT, PendingFilterUnsupported, RemoteSessionBridge, load_remote_config,
+)
+from bridge.store import SessionBridge, resolve_agent_id
 from handoff import detect_github_repo, issue_labels, issue_order, load_config, workspace_slug
 
 DEFAULT_ROOT = Path.home() / "OneAM"
@@ -102,22 +105,29 @@ def json_command(args, timeout, cwd=None, field=None):
 
 def pending_lines(agent_id="rig"):
     canonical = resolve_agent_id(agent_id or "rig")
+    source = "config"
     try:
         remote_cfg = load_remote_config()
+        if not remote_cfg.url and not os.getenv("ONEAM_BRIDGE_DB"):
+            if load_config(Path.home()).get("hq_snapshot_loopback") is True:
+                remote_cfg = load_remote_config(url=f"http://{DEFAULT_HTTP_HOST}:{DEFAULT_HTTP_PORT}")
+        source = "HTTP" if remote_cfg.url else "SQLite"
         bridge = RemoteSessionBridge(remote_cfg) if remote_cfg.url else SessionBridge(db_path=None)
-        rows = bridge.status(None, recipient=canonical)
+        try:
+            active = bridge.status(None, recipient=canonical, pending_only=True)
+            count = f"{len(active)}+" if len(active) == 200 else str(len(active))
+        except PendingFilterUnsupported:
+            # Older servers omit needs-review and metadata in /v1/inbox.
+            active, _ = bridge.peek_inbox([canonical], limit=200)
+            yield "- DEGRADED (oneam-bridge HTTP): legacy inbox, needs-review unavailable"
+            count = f">={len(active)}" if active else "unknown"
         stops = bridge.active_stops(canonical)
-    except (BridgeError, OSError) as error:
-        yield f"- ERROR (oneam-bridge): {compact(error, 140)}"
+    except (sqlite3.Error, ValueError, OSError) as error:
+        yield f"- ERROR (oneam-bridge {source}): {type(error).__name__}"
         return
 
-    active = [
-        item for item in rows
-        if item.get("state") in ("queued", "offered", "needs-review")
-    ]
-    active.sort(key=lambda item: (not bool(item.get("active_stop")), int(item.get("seq") or 0)))
     stop_suffix = f" · active STOP: {len(stops)}" if stops else ""
-    yield f"- Pending ({compact(canonical, 40)}): {len(active)}{stop_suffix}"
+    yield f"- Pending ({compact(canonical, 40)}): {count}{stop_suffix}"
     for item in active[:20]:
         ident = compact(item.get("id"))[:8]
         seq = item.get("seq")

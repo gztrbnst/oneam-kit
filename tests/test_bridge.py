@@ -1,11 +1,13 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
@@ -414,6 +416,90 @@ class SessionBridgeHttpTests(unittest.TestCase):
         self.server.server_close()
         self.thread.join(timeout=2)
         self.tmp.cleanup()
+
+    def snapshot_lines(self, remote):
+        env = {"ONEAM_BRIDGE_DB": str(self.db_path),
+               "ONEAM_BRIDGE_URL": self.url if remote else "",
+               "ONEAM_BRIDGE_TOKEN": self.token}
+        with patch.dict(os.environ, env), patch.object(Path, "home", return_value=Path(self.tmp.name)):
+            snapshot = runpy.run_path(str(REPO / "bin/hq-snapshot"))
+            return list(snapshot["snapshot"](Path(self.tmp.name), "work", Path(self.tmp.name),
+                                             [], 0, True, agent_id="worker"))
+
+    def test_snapshot_history_and_limits(self):
+        local = SessionBridge(db_path=self.db_path)
+        def send(**kwargs):
+            return local.enqueue(sender="sender", recipient="worker", message="task", **kwargs)
+
+        first = send(topic="old")
+        for count in range(1, 201):
+            local.cancel("sender", send(idempotency_key=str(count))["id"], "test")
+            if count >= 199:
+                for remote in (False, True):
+                    with self.subTest(count=count, remote=remote):
+                        lines = self.snapshot_lines(remote)
+                        self.assertIn("- Pending (worker): 1", lines)
+                        self.assertTrue(any(first["id"][:8] in line and "old" in line for line in lines))
+        send(kind="stop")
+        send(kind="status", expires_at="2000-01-01T00:00:00Z", now=1)
+        send(expires_at="2000-01-01T00:00:00Z", now=1)
+        for index in range(19):
+            send(idempotency_key=f"live-{index}", now=1)
+
+        def delivery_states():
+            conn = sqlite3.connect(self.db_path)
+            try:
+                return conn.execute("SELECT id, state, body FROM messages ORDER BY seq").fetchall()
+            finally:
+                conn.close()
+
+        before = delivery_states()
+        for remote in (False, True):
+            lines = self.snapshot_lines(remote)
+            self.assertIn("- Pending (worker): 22 · active STOP: 1", lines)
+            items = [line for line in lines if "sender->worker" in line]
+            self.assertEqual(len(items), 20)
+            self.assertIn("[STOP]", items[0])
+            self.assertTrue(any("needs-review" in line for line in items))
+            self.assertEqual(delivery_states(), before)
+        for index in range(179):
+            send(idempotency_key=f"extra-{index}")
+            if index >= 177:
+                for remote in (False, True):
+                    self.assertIn("- Pending (worker): 200+ · active STOP: 1", self.snapshot_lines(remote))
+
+    def test_snapshot_legacy_http(self):
+        with patch.object(RemoteSessionBridge, "_request", side_effect=[
+            {"messages": []}, {"messages": [], "has_more": False}, {"stops": []},
+        ]):
+            output = "\n".join(self.snapshot_lines(True))
+            self.assertIn("DEGRADED", output)
+            self.assertIn("Pending (worker): unknown", output)
+
+    def test_snapshot_config_without_url(self):
+        config = Path(self.tmp.name) / ".config/oneam/config.json"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text('{"hq_snapshot_loopback": true}', encoding="utf-8")
+        env = {"ONEAM_BRIDGE_URL": "", "ONEAM_BRIDGE_DB": "", "ONEAM_BRIDGE_TOKEN": self.token}
+        with patch.dict(os.environ, env), patch.object(Path, "home", return_value=Path(self.tmp.name)), \
+                patch("bridge.http_transport.DEFAULT_HTTP_PORT", self.port):
+            snapshot = runpy.run_path(str(REPO / "bin/hq-snapshot"))
+            self.assertEqual(list(snapshot["pending_lines"]("worker")), ["- Pending (worker): 0"])
+
+    def test_snapshot_error_isolated(self):
+        for method in ("status", "active_stops"):
+            with patch.object(SessionBridge, method, side_effect=sqlite3.OperationalError("private")):
+                output = "\n".join(self.snapshot_lines(False))
+                self.assertIn("ERROR (oneam-bridge SQLite)", output)
+                self.assertIn("## Projects", output)
+                self.assertNotIn("private", output)
+                self.assertNotIn("Pending (", output)
+        self.server.shutdown()
+        self.server.server_close()
+        output = "\n".join(self.snapshot_lines(True))
+        self.assertIn("ERROR (oneam-bridge HTTP)", output)
+        self.assertIn("## Projects", output)
+        self.assertNotIn("Pending (", output)
 
     def test_non_loopback_requires_token(self):
         with self.assertRaises(BridgeError):

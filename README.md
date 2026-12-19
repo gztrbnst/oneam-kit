@@ -46,6 +46,7 @@ oneam context
 - `--memory` *(по умолчанию)* — `oneam-handoff`, `oneam-wiki`, `oneam-lint`.
 - `--kit` — `delegate-router`, `review-diff`, `verify-before-done`.
 - `--hq` — `hq-triage`, а также `hq-snapshot` и `oneam-sync-labels` в `~/.local/bin/`.
+  Для `hq-snapshot` в сессии без записи в SQLite можно включить `"hq_snapshot_loopback": true` в `~/.config/oneam/config.json`, если доступен доверенный Bridge на `127.0.0.1:8766`. Явный URL имеет приоритет, затем `ONEAM_BRIDGE_DB`. По умолчанию используется SQLite. Сводка выводит до 20 строк, `200+` означает не менее 200 входящих. При `DEGRADED` старый HTTP-сервер не учитывает `needs-review`.
 - `--all` — все три модуля сразу.
 
 ---
