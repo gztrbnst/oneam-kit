@@ -15,6 +15,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
+from .access import allow_post, load_clients
 from .store import DEFAULT_BUDGET, DEFAULT_OFFER_LIMIT, DEFAULT_SESSION_TTL_SEC, BridgeError, SessionBridge
 
 DEFAULT_HTTP_HOST = "127.0.0.1"
@@ -177,7 +178,7 @@ def verify_bearer_token(header: str | None, expected: str | None) -> bool:
     parts = header.strip().split(None, 1)
     if len(parts) != 2 or parts[0].lower() != "bearer":
         return False
-    return hmac.compare_digest(parts[1].strip(), expected)
+    return hmac.compare_digest(parts[1].strip().encode(), expected.encode())
 
 
 def _validate_http_url(url: str) -> str:
@@ -427,16 +428,49 @@ class RemoteSessionBridge:
         return messages, payload["has_more"]
 
 
+    def reserve_wake(self, recipient: str, *, retry: bool = False, now: int | None = None) -> str | None:
+        result = self._request("POST", "/v1/wakes/reserve", body={"recipient": recipient, "retry": retry})
+        if "token" not in result or (result["token"] is not None and not isinstance(result["token"], str)):
+            raise BridgeError("invalid wake response")
+        return result["token"]
+
+    def finish_wake(self, recipient: str, token: str, *, transport: str = "none",
+                    native_id: str | None = None, error: str | None = None,
+                    uncertain: bool = False, now: int | None = None) -> None:
+        result = self._request("POST", "/v1/wakes/finish", body={
+            "recipient": recipient, "token": token, "transport": transport,
+            "native_id": native_id, "error": error, "uncertain": uncertain,
+        })
+        if result.get("ok") is not True:
+            raise BridgeError("invalid wake response")
+
+    def observe_wake(self, recipient: str, prompt: str) -> bool:
+        if not isinstance(prompt, str):
+            return False
+        match = re.match(r"BRIDGE-WAKE:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12};", prompt)
+        if not match:
+            return False
+        marker = match.group(0)
+        result = self._request("POST", "/v1/wakes/observe", body={"recipient": recipient, "marker": marker})
+        if not isinstance(result.get("observed"), bool):
+            raise BridgeError("invalid wake response")
+        return result["observed"]
+
+
 def serve_bridge(
     *,
     host: str = DEFAULT_HTTP_HOST,
     port: int = DEFAULT_HTTP_PORT,
     db_path: Path | None = None,
     token: str | None = None,
+    clients_file: Path | None = None,
 ) -> ThreadingHTTPServer:
     """Create a ThreadingHTTPServer exposing SessionBridge over authenticated HTTP JSON API."""
     resolved_token = token.strip() if isinstance(token, str) and token.strip() else None
-    if host not in _LOOPBACK_HOSTS and not resolved_token:
+    clients = load_clients(clients_file) if clients_file is not None else ()
+    if clients and resolved_token:
+        raise BridgeError("choose a client policy or a shared token")
+    if host not in _LOOPBACK_HOSTS and not resolved_token and not clients:
         raise BridgeError(
             "для прослушивания bridge HTTP вне loopback требуется ONEAM_BRIDGE_TOKEN (--token)"
         )
@@ -455,7 +489,11 @@ def serve_bridge(
             self.wfile.write(encoded)
 
         def _require_auth(self) -> bool:
-            if not verify_bearer_token(self.headers.get("Authorization"), resolved_token):
+            header = self.headers.get("Authorization")
+            self.client = None
+            if clients:
+                self.client = next((c for c in clients if verify_bearer_token(header, c.token)), None)
+            if (clients and self.client is None) or (not clients and not verify_bearer_token(header, resolved_token)):
                 self._send_json(401, {"ok": False, "error": "unauthorized"})
                 return False
             return True
@@ -491,6 +529,19 @@ def serve_bridge(
 
             if not self._require_auth():
                 return
+
+            if self.client:
+                if route == "/v1/inbox":
+                    addresses = qs.get("recipients", [""])[0].split(",")
+                elif route == "/v1/stops":
+                    addresses = qs.get("recipient", [])[:1]
+                elif route == "/v1/messages/status":
+                    addresses = qs.get("recipient", [])[:1] + qs.get("actor", [])[:1]
+                else:
+                    addresses = []
+                if not self.client.allows("read", *addresses):
+                    self._send_json(403, {"ok": False})
+                    return
 
             try:
                 if route == "/v1/sessions":
@@ -537,7 +588,37 @@ def serve_bridge(
             if payload is None:
                 return
 
+            if (self.client and not allow_post(self.client, route, payload)) or (
+                not self.client and route.startswith("/v1/wakes/")
+            ):
+                self._send_json(403, {"ok": False})
+                return
             try:
+                if route.startswith("/v1/wakes/"):
+                    recipient = payload.get("recipient")
+                    if not isinstance(recipient, str) or not recipient:
+                        raise BridgeError("invalid recipient")
+                    if route == "/v1/wakes/reserve":
+                        retry = payload.get("retry", False)
+                        if not isinstance(retry, bool):
+                            raise BridgeError("invalid retry")
+                        self._send_json(200, {"token": bridge.reserve_wake(recipient, retry=retry)})
+                    elif route == "/v1/wakes/finish":
+                        token = payload.get("token")
+                        transport = payload.get("transport", "none")
+                        uncertain = payload.get("uncertain", False)
+                        native_id, error = payload.get("native_id"), payload.get("error")
+                        if not isinstance(token, str) or not token or not isinstance(transport, str) or not isinstance(
+                            uncertain, bool
+                        ) or any(x is not None and not isinstance(x, str) for x in (native_id, error)):
+                            raise BridgeError("invalid wake result")
+                        bridge.finish_wake(recipient, token, transport=transport, native_id=native_id,
+                                           error=error, uncertain=uncertain)
+                        self._send_json(200, {"ok": True})
+                    else:
+                        observed = bridge.observe_wake(recipient, payload.get("marker"))
+                        self._send_json(200, {"observed": observed})
+                    return
                 if route == "/v1/sessions/register":
                     record = bridge.register_session(
                         str(payload.get("session_id") or ""),

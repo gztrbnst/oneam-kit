@@ -213,7 +213,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             host=args.host,
             port=args.port,
             db_path=args.db,
-            token=cfg.token,
+            token=None if args.clients_file else cfg.token,
+            clients_file=args.clients_file,
         )
     except (BridgeError, OSError) as err:
         return _fail(err, as_json=args.json)
@@ -223,7 +224,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         "ok": True,
         "service": "oneam-bridge",
         "listening": f"http://{bound_host}:{bound_port}",
-        "auth_required": bool(cfg.token),
+        "auth_required": bool(args.clients_file or cfg.token),
         "db": str(args.db or default_db_path()),
     }
     print(json.dumps(info, ensure_ascii=False), flush=True)
@@ -356,7 +357,9 @@ def register_bridge_subparser(subparsers: argparse._SubParsersAction) -> None:
     srv.add_argument("--host", default=DEFAULT_HTTP_HOST, help=f"адрес прослушивания (по умолчанию {DEFAULT_HTTP_HOST})")
     srv.add_argument("--port", type=int, default=DEFAULT_HTTP_PORT, help=f"порт (по умолчанию {DEFAULT_HTTP_PORT})")
     srv.add_argument("--db", type=Path, help="путь к SQLite-файлу session-bridge")
-    srv.add_argument("--token", help="Bearer-токен авторизации (или ONEAM_BRIDGE_TOKEN; обязателен вне loopback)")
+    auth = srv.add_mutually_exclusive_group()
+    auth.add_argument("--clients-file", type=Path, help="JSON с правами клиентов вместо общего токена")
+    auth.add_argument("--token", help="Bearer-токен авторизации (или ONEAM_BRIDGE_TOKEN; обязателен вне loopback)")
     srv.add_argument("--json", action="store_true", help="компактный JSON-вывод")
     srv.set_defaults(run=cmd_serve)
 

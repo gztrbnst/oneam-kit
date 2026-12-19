@@ -505,6 +505,11 @@ class SessionBridgeHttpTests(unittest.TestCase):
         with self.assertRaises(BridgeError):
             serve_bridge(host="0.0.0.0", port=0, db_path=self.db_path, token=None)
 
+    def test_shared_token_cannot_manage_wakes(self):
+        client = RemoteSessionBridge(url=self.url, token=self.token)
+        with self.assertRaisesRegex(BridgeError, "403"):
+            client.reserve_wake("worker")
+
     def test_auth_rejects_missing_or_wrong_token(self):
         unauth = RemoteSessionBridge(url=self.url, token=None)
         self.assertTrue(unauth.health()["ok"])
