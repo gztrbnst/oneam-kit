@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,7 @@ from .store import (
     DEFAULT_BUDGET,
     DEFAULT_OFFER_LIMIT,
     DEFAULT_SESSION_TTL_SEC,
+    MAX_MESSAGE_LENGTH,
     VALID_HARNESSES,
     VALID_KINDS,
     BridgeError,
@@ -84,14 +86,42 @@ def cmd_list(args: argparse.Namespace) -> int:
     return _emit({"sessions": sessions}, as_json=args.json)
 
 
+def _read_message(args: argparse.Namespace) -> str:
+    if args.message is not None:
+        text = args.message
+    else:
+        # Binary reads preserve CRLF and trailing newlines. Allow a UTF-8 BOM.
+        limit = MAX_MESSAGE_LENGTH * 4 + 3
+        if args.stdin or args.message_file == "-":
+            if sys.stdin is None:
+                raise BridgeError("stdin недоступен")
+            data = sys.stdin.buffer.read(limit + 1)
+        else:
+            with Path(args.message_file).open("rb") as stream:
+                data = stream.read(limit + 1)
+        if len(data) > limit:
+            raise BridgeError(f"сообщение превышает {MAX_MESSAGE_LENGTH} символов")
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            raise BridgeError("для сообщения требуется UTF-8") from None
+    if not text.strip() or len(text) > MAX_MESSAGE_LENGTH:
+        raise BridgeError(f"текст сообщения должен содержать от 1 до {MAX_MESSAGE_LENGTH} символов")
+    if args.message_sha256 is not None:
+        if hashlib.sha256(text.encode("utf-8")).hexdigest() != args.message_sha256.lower():
+            raise BridgeError("SHA-256 сообщения не совпадает, отправка отменена")
+    return text
+
+
 def cmd_send(args: argparse.Namespace) -> int:
     try:
-        bridge = _open_bridge(args)
         sender = _resolve_actor(args.sender)
+        message = _read_message(args)
+        bridge = _open_bridge(args)
         record = bridge.enqueue(
             sender=sender,
             recipient=args.to,
-            message=args.message,
+            message=message,
             summary=args.summary or "",
             kind=args.kind,
             topic=args.topic,
@@ -315,7 +345,11 @@ def register_bridge_subparser(subparsers: argparse._SubParsersAction) -> None:
     _add_db_and_json(snd)
     snd.add_argument("--from", dest="sender", help="ID отправителя (или из ONEAM_SESSION_ID)")
     snd.add_argument("--to", required=True, help="ID получателя")
-    snd.add_argument("--message", required=True, help="текст сообщения (1..12000 симв.)")
+    source = snd.add_mutually_exclusive_group(required=True)
+    source.add_argument("--message", help="текст сообщения (через .cmd только одна строка)")
+    source.add_argument("--message-file", metavar="PATH", help="файл UTF-8 или - для stdin")
+    source.add_argument("--stdin", action="store_true", help="прочитать сообщение из stdin (UTF-8)")
+    snd.add_argument("--message-sha256", metavar="HEX", help="проверить SHA-256 текста UTF-8 без BOM до отправки")
     snd.add_argument("--summary", default="", help="краткая тема (до 180 симв.)")
     snd.add_argument("--kind", choices=VALID_KINDS, default="task")
     snd.add_argument("--topic", help="явный ключ темы для ревизий (по умолчанию --revision 1)")

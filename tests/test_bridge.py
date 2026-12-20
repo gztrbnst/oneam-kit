@@ -1,3 +1,5 @@
+from contextlib import closing
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -350,6 +352,54 @@ class SessionBridgeUnitTests(unittest.TestCase):
 
 
 class SessionBridgeCliTests(unittest.TestCase):
+    def test_multiline_sources(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = root / "queue.sqlite"
+            path = root / "report with spaces.txt"
+            env = dict(os.environ, ONEAM_SESSION_ID="writer", PYTHONUTF8="1")
+            cmd = [sys.executable, str(REPO / "bin/oneam")]
+            if os.name == "nt":
+                # Exercise a batch launcher without putting the message in argv.
+                launcher = root / "oneam.cmd"
+                launcher.write_bytes(b'@"%TEST_PYTHON%" "%TEST_CLI%" %*\r\n')
+                env.update(TEST_PYTHON=cmd[0], TEST_CLI=cmd[1])
+                cmd = [str(launcher)]
+            for newline in ("\n", "\r\n"):
+                body = newline.join(['  Отчёт "A&B"', "", "+ строка", "END  ", ""]).encode()
+                path.write_bytes(b"\xef\xbb\xbf" + body)
+                for source in (["--message-file", str(path)], ["--stdin"], ["--message-file", "-"]):
+                    result = subprocess.run(
+                        [*cmd, "bridge", "send", "--db", str(db), "--to", "reader",
+                         "--message-sha256", hashlib.sha256(body).hexdigest().upper(), *source, "--json"],
+                        env=env, input=body, capture_output=True, timeout=30,
+                    )
+                    self.assertEqual(result.returncode, 0, (result.stderr, result.stdout))
+                    with closing(sqlite3.connect(db)) as conn:
+                        stored = conn.execute("SELECT body FROM messages WHERE id=?",
+                                              (json.loads(result.stdout)["id"],)).fetchone()[0]
+                    self.assertEqual(stored.encode(), body)
+
+    def test_invalid_input_never_enqueued(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "queue.sqlite"
+            for args, data in [
+                ([], b""), (["--stdin", "--message", "x"], b"x"),
+                (["--message-file", str(db)], b""), (["--stdin"], b" \r\n"),
+                (["--stdin"], b"bad\xff"), (["--stdin"], b"x" * 12001),
+                (["--stdin"], b"x" * 50000),
+                (["--message-sha256", hashlib.sha256(b"a\nb").hexdigest(), "--message", "a"], b""),
+            ]:
+                result = subprocess.run(
+                    [sys.executable, str(REPO / "bin/oneam"), "bridge", "send",
+                     "--db", str(db), "--to", "reader", "--json", *args],
+                    env=dict(os.environ, ONEAM_SESSION_ID="writer", PYTHONUTF8="1"),
+                    input=data, capture_output=True, timeout=30,
+                )
+                self.assertNotEqual(result.returncode, 0, args)
+                self.assertNotIn(b"Traceback", result.stderr)
+                self.assertFalse(db.exists())
+
     def test_cli_end_to_end(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "bridge.sqlite"
@@ -394,6 +444,18 @@ class SessionBridgeCliTests(unittest.TestCase):
 
 
 class SessionBridgeHttpTests(unittest.TestCase):
+    def test_cli_stdin_http_exact_limit(self):
+        body = ("😀" * 11995 + "\r\nEND").encode()
+        result = subprocess.run(
+            [sys.executable, str(REPO / "bin/oneam"), "bridge", "send",
+             "--url", self.url, "--token", self.token, "--to", "reader", "--stdin", "--json"],
+            env=dict(os.environ, ONEAM_SESSION_ID="writer", PYTHONUTF8="1"),
+            input=body, capture_output=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, (result.stderr, result.stdout))
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            self.assertEqual(conn.execute("SELECT body FROM messages").fetchone()[0].encode(), body)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.db_path = Path(self.tmp.name) / "bridge-http.sqlite"

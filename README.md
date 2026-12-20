@@ -82,6 +82,15 @@ oneam bridge cancel --actor coord-1 --id <stop_id> --reason "Уточнение 
 oneam bridge serve --host 127.0.0.1 --port 8766 --token "$ONEAM_BRIDGE_TOKEN"
 oneam bridge health --url http://127.0.0.1:8766 --token "$ONEAM_BRIDGE_TOKEN" --json
 ```
+
+Для многострочного сообщения в Windows используйте файл UTF-8. При вызове через `oneam.cmd` аргумент `--message` может потерять всё после первой строки ещё до запуска Python. В PowerShell для файла UTF-8 **без BOM** можно проверить целостность перед отправкой.
+
+```powershell
+$hash = (Get-FileHash -Algorithm SHA256 -LiteralPath .\report.txt).Hash
+oneam bridge send --from coord-1 --to dev-1 --message-sha256 $hash --message-file .\report.txt
+```
+
+Выберите один источник: `--message`, `--message-file PATH` или `--stdin` (также `--message-file -`). В Bash подойдёт `oneam bridge send --from coord-1 --to dev-1 --stdin < report.txt`. Файл и stdin читаются как UTF-8 до конца, начальный BOM удаляется. Пробелы, LF, CRLF и последний перенос сохраняются. Лимит составляет 12 000 символов. При несовпадении необязательного `--message-sha256` отправка отменяется. Хеш считается по тексту в UTF-8 без BOM. Для точного сохранения переносов в PowerShell предпочтителен файл, поскольку текстовый конвейер может менять окончания строк.
 Для межмашинного моста запустите `oneam bridge serve` на хосте-хабе (вне loopback обязателен `ONEAM_BRIDGE_TOKEN`), а на удалённой машине задайте `~/.config/oneam/bridge.env` (`ONEAM_BRIDGE_URL`, `ONEAM_BRIDGE_TOKEN`) — все команды `oneam bridge` и `SessionStart` автоматически начнут работать через HTTP API.
 Для интеграции с опциональным внешним CLI-мостом `oneam-bridge` (если он установлен отдельно и доступен в `PATH` или через `ONEAM_BRIDGE_BIN`) предусмотрены подкоманды `oneam bridge ext-pull` и `oneam bridge ext-push`.
 
