@@ -40,6 +40,44 @@ class _FakeResponse:
 
 
 class RigClientUnitTests(unittest.TestCase):
+    def test_strict_length_profiles(self):
+        from handoff_auto.core import make_rig_generator
+
+        success = "# Handoff: test\n\n## Последняя тема разговора\nПроверены профили клиента."
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            for profile, effort, limit in (("summary", "low", 8192), ("extract", "none", 4096),
+                                           ("interactive", "low", 16384)):
+                for partial in ("", "partial"):
+                    for twice in (False, True):
+                        with self.subTest(profile=profile, partial=partial, twice=twice):
+                            calls = []
+
+                            def opener(req, timeout):
+                                body = json.loads(req.data)
+                                calls.append((body["reasoning_effort"], body["max_tokens"]))
+                                cut = len(calls) == 1 or twice
+                                return _FakeResponse({"choices": [{
+                                    "finish_reason": "length" if cut else "stop",
+                                    "message": {"content": partial if cut else success},
+                                }]})
+
+                            def run():
+                                if profile == "summary":
+                                    generate = make_rig_generator(home=home, env={}, opener=opener)
+                                    return generate("test", None, "test", 12000, None)
+                                cfg = load_rig_config(home=home, env={}, profile=profile)
+                                return ask_rig("test", cfg, opener=opener,
+                                               retry_on_length_max_tokens=limit * 2).content
+
+                            if twice:
+                                with self.assertRaises(RigError) as error:
+                                    run()
+                                self.assertEqual(error.exception.category, "length_truncated")
+                            else:
+                                self.assertEqual(run(), success)
+                            self.assertEqual(calls, [(effort, limit), (effort, limit * 2)])
+
     def test_profiles_and_overrides(self):
         with tempfile.TemporaryDirectory() as tmp:
             def config(**kw):

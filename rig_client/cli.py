@@ -158,11 +158,11 @@ def register_rig_subparser(subparsers: argparse._SubParsersAction) -> None:
         "--retry-on-length",
         type=int,
         metavar="MAX_TOKENS",
-        help="при пустом ответе с finish_reason=length повторить с увеличенным max_tokens",
+        help="при любом ответе с finish_reason=length повторить с увеличенным max_tokens",
     )
     ask_parser.add_argument(
         "--fail-on-length",
-        action="store_true",
-        help="возвращать ошибку, если finish_reason=length (даже при непустом тексте)",
+        action="store_true", default=True,
+        help="по умолчанию возвращать ошибку, если finish_reason=length (даже при непустом тексте)",
     )
     ask_parser.set_defaults(run=cmd_ask)

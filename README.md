@@ -113,6 +113,7 @@ oneam rig ask --profile summary --prompt "Суммаризируй лог" --inp
 | review | Анализ и ревью | high | 32768 |
 
 Без профиля дорожка background выбирает summary, остальные запросы используют interactive. Для классификации и ревью укажите профиль явно. Параметры `--reasoning-effort` и `--max-tokens` по отдельности переопределяют профиль. Значение `none` передаётся серверу явно. Auto-handoff при обрезке повторяет запрос один раз с лимитом 16384.
+При `finish_reason=length` клиент по умолчанию отклоняет даже непустой ответ. Если задан увеличенный лимит `--retry-on-length`, клиент повторяет запрос один раз с прежним `reasoning_effort`. При повторной обрезке возвращается ошибка `length_truncated`.
 Приоритет конфигурации: CLI-флаги → переменные окружения (`ONEAM_RIG_URL`, `ONEAM_RIG_API_KEY`, `ONEAM_RIG_MODEL`) → `~/.config/oneam/rig.env` → `~/.config/oneam/config.json` (`rig`) → `http://127.0.0.1:8080/v1`. Для Windows есть PowerShell-обёртка `rig_client/ask-rig.ps1`.
 
 ### Контракт адаптеров (`oneam adapter`)

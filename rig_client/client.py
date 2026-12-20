@@ -17,11 +17,11 @@ from urllib.request import Request, urlopen
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
 DEFAULT_MODEL = "local"
-DEFAULT_MAX_TOKENS = 8192
+DEFAULT_MAX_TOKENS = 16384
 TASK_PROFILES = {
-    "summary": ("low", DEFAULT_MAX_TOKENS),
+    "summary": ("low", 8192),
     "extract": ("none", 4096),
-    "interactive": ("low", 16384),
+    "interactive": ("low", DEFAULT_MAX_TOKENS),
     "review": ("high", 32768),
 }
 DEFAULT_TIMEOUT_SEC = 180.0
@@ -85,7 +85,7 @@ class RigConfig:
     api_key: str | None = None
     model: str = DEFAULT_MODEL
     lane: str = "interactive"
-    reasoning_effort: str | None = None
+    reasoning_effort: str | None = "low"
     max_tokens: int = DEFAULT_MAX_TOKENS
     temperature: float | None = None
     timeout_sec: float = DEFAULT_TIMEOUT_SEC
@@ -523,7 +523,7 @@ def ask_rig(
     *,
     system_prompt: str | None = None,
     retry_on_length_max_tokens: int | None = None,
-    fail_on_length: bool = False,
+    fail_on_length: bool = True,
     opener: Callable[..., Any] = urlopen,
 ) -> RigResponse:
     if not prompt or not prompt.strip():
