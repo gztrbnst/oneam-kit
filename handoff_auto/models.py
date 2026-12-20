@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections import deque
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 import re
 from typing import Any
@@ -132,6 +132,17 @@ def strip_large_code_dumps(text: str, *, max_fence_chars: int = 400) -> str:
     return _CODE_FENCE_RE.sub(_replace, text)
 
 
+@dataclass
+class DigestStats:
+    dropped_messages: int = 0
+    shortened_messages: int = 0
+    skipped_sessions: int = 0
+
+
+# Keep the adapter API compatible with external session providers.
+digest_stats: ContextVar[DigestStats | None] = ContextVar("digest_stats", default=None)
+
+
 def build_bounded_digest(
     messages: list[tuple[str, str]],
     *,
@@ -141,25 +152,62 @@ def build_bounded_digest(
     """Keep the most recent sanitized (role, text) pairs within max_chars."""
     if max_chars <= 0 or not messages:
         return ""
-    kept: deque[str] = deque()
-    total = 0
-    for raw_role, raw_text in messages:
-        content = strip_large_code_dumps(raw_text)
-        content = redact_text(content).strip()
+    stats = digest_stats.get()
+
+    def shorten(value: str, size: int) -> str:
+        if len(value) <= size:
+            return value
+        if size <= 1:
+            return "…"[:size]
+        left = size // 2
+        return value[:left] + "…" + value[len(value) - (size - left - 1):]
+
+    # Reserve the last two user turns, including intermediate assistant messages.
+    recent = []
+    users = 0
+    older = iter(reversed(messages))
+    for role, raw in older:
+        content = redact_text(strip_large_code_dumps(raw)).strip()
         if not content:
             continue
-        if len(content) > max_message_chars:
-            content = "…" + content[-(max_message_chars - 1):]
-        role = redact_text(str(raw_role or "message")).strip()[:32]
-        entry = f"{role}: {content}\n"
-        if len(entry) > max_chars:
-            tail = max_chars - len(role) - 4
-            entry = f"{role}: …{content[-tail:]}\n" if tail > 0 else entry[-max_chars:]
-        kept.append(entry)
-        total += len(entry)
-        while total > max_chars and kept:
-            total -= len(kept.popleft())
-    return "".join(kept)
+        label = redact_text(str(role or "message")).strip()[:32]
+        recent.append(f"{label}: {content}\n")
+        users += label.casefold() == "user"
+        if users == 2:
+            break
+
+    remaining = max_chars - sum(map(len, recent))
+    if remaining < 0:
+        # Share space fairly, returning unused capacity from short questions.
+        available = max_chars
+        order = sorted(range(len(recent)), key=lambda i: len(recent[i]))
+        for count, idx in enumerate(order):
+            size = available // (len(order) - count)
+            if stats is not None and size < len(recent[idx]):
+                if size <= 1:
+                    stats.dropped_messages += 1
+                else:
+                    stats.shortened_messages += 1
+            recent[idx] = shorten(recent[idx], size)
+            available -= len(recent[idx])
+    else:
+        for role, raw in older:
+            content = redact_text(strip_large_code_dumps(raw)).strip()
+            if not content:
+                continue
+            label = redact_text(str(role or "message")).strip()[:32]
+            entry = f"{label}: {shorten(content, max_message_chars)}\n"
+            if len(entry) > remaining:
+                if stats is not None:
+                    stats.dropped_messages += 1
+                break
+            if stats is not None and len(content) > max_message_chars:
+                stats.shortened_messages += 1
+            recent.append(entry)
+            remaining -= len(entry)
+    if stats is not None:
+        stats.dropped_messages += sum(1 for _, raw in older if raw.strip())
+    return "".join(reversed(recent))
 
 
 def truncate_utf8(text: str, max_bytes: int) -> str:

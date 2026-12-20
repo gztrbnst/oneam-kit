@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -36,6 +37,8 @@ from .adapters import build_adapters
 from .models import (
     DEFAULT_DIGEST_MAX_CHARS,
     DEFAULT_IDLE_MINUTES,
+    DigestStats,
+    digest_stats,
     IdleSession,
     SessionAdapter,
     redact_text,
@@ -43,6 +46,7 @@ from .models import (
     truncate_utf8,
 )
 
+TOPIC = "Последняя тема разговора"
 DEFAULT_SECTIONS: tuple[str, ...] = (
     "Дата/ветка",
     "Состояние сейчас",
@@ -201,6 +205,7 @@ class AutoHandoffConfig:
     targets: dict[str, HandoffTarget]
     state_file: Path
     pending_archive_file: Path
+    digest_max_chars: int = DEFAULT_DIGEST_MAX_CHARS
 
 
 @dataclass
@@ -210,6 +215,7 @@ class ProjectRunOutcome:
     sessions: list[dict[str, Any]]
     handoff_written: bool = False
     handoff_bytes: int = 0
+    digest: DigestStats = field(default_factory=DigestStats)
     log_path: str | None = None
     log_appended: bool = False
     archived_sessions: list[str] = field(default_factory=list)
@@ -224,6 +230,7 @@ class ProjectRunOutcome:
             "sessions": self.sessions,
             "handoff_written": self.handoff_written,
             "handoff_bytes": self.handoff_bytes,
+            "digest": vars(self.digest).copy(),
             "archived_sessions": self.archived_sessions,
         }
         if self.log_path:
@@ -444,6 +451,7 @@ def load_auto_config(
         projects_dir=projects_dir,
         contours=tuple(contours),
         max_bytes=max_bytes,
+        digest_max_chars=positive_int(raw_cfg, "digest_max_chars", DEFAULT_DIGEST_MAX_CHARS),
         targets=targets,
         state_file=resolved_state,
         pending_archive_file=resolved_pending,
@@ -645,6 +653,7 @@ def combine_session_digests(
     items: Sequence[tuple[SessionAdapter, IdleSession]],
     *,
     max_chars: int = DEFAULT_DIGEST_MAX_CHARS,
+    included: list[tuple[SessionAdapter, IdleSession]] | None = None,
 ) -> str:
     """Merge digests from one or more adapters/sessions into one bounded text block."""
     if not items or max_chars <= 0:
@@ -659,19 +668,20 @@ def combine_session_digests(
         title_part = f" · {redact_text(sess.title)[:80]}" if sess.title else ""
         header = f"=== [{sess.adapter}] {sess.session_id[:8]} ({ts}){title_part} ===\n"
         if len(header) >= remaining:
-            if not sections:
-                digest = adapter.extract_digest(sess, max_chars=per_session)
-                sections.append((header + digest)[-remaining:])
-            break
-        digest = adapter.extract_digest(sess, max_chars=per_session)
+            if sections:
+                break
+            header = ""
+        available = min(per_session, remaining - len(header))
+        digest = adapter.extract_digest(sess, max_chars=available)
         if not digest.strip():
             continue
-        available = remaining - len(header)
         if len(digest) > available:
-            digest = "…" + digest[-(available - 1):] if available > 1 else "\n"
+            digest = "…" + digest[-(available - 1):] if available > 1 else "…"
         block = header + digest
         sections.append(block)
-        remaining -= len(block)
+        if included is not None:
+            included.append((adapter, sess))
+        remaining -= len(block) + 1
 
     combined = "\n".join(reversed(sections))
     return redact_text(combined).strip()
@@ -718,7 +728,7 @@ def make_rig_generator(
             timeout_sec=timeout_sec,
         )
         heading = f"# Handoff: {slug}"
-        structure = "\n".join(f"## {section}" for section in DEFAULT_SECTIONS)
+        structure = "\n".join(f"## {section}" for section in (*DEFAULT_SECTIONS[:1], TOPIC, *DEFAULT_SECTIONS[1:]))
         target_bytes = max(400, int(max_bytes * 0.85))
         system_prompt = (
             f"Подготовь записку oneam-handoff на русском: ориентируйся на ~{target_bytes} байт UTF-8 "
@@ -729,6 +739,9 @@ def make_rig_generator(
             "Исключи секреты, токены, пароли и персональные данные. "
             "Если в дайджесте несколько сессий (например, Antigravity и Codex), объедини их итоги в один цельный handoff; "
             "при противоречиях приоритет у более поздней даты. "
+            "В обязательной секции «## Последняя тема разговора» кратко передай последний вопрос "
+            "из самой свежей сессии, результат, предложенные варианты и оговорки о статусах. "
+            "Если пользователь ещё не выбрал вариант, явно укажи это. Не выдавай предложения за решения. "
             "В секции «## Принятые решения» кратко зафиксируй ключевые решения и почему так выбрано (1–5 пунктов). "
             f"В секции «## Следующий шаг» при необходимости укажи ссылки на wiki/{slug}/ и log/{slug}.md. "
             "Сохрани все обязательные секции полными и непустыми, особенно финальную секцию «## Следующий шаг». "
@@ -753,6 +766,9 @@ def make_rig_generator(
         if opener is not None:
             kwargs["opener"] = opener
         resp = ask_rig(user_prompt, rig_cfg, **kwargs)
+        problems = validate_handoff_completeness(_strip_markdown_fence(resp.content), required_sections=(TOPIC,))
+        if problems:
+            raise IncompleteHandoffError(problems)
         return resp.content
 
     return _generate
@@ -887,7 +903,7 @@ def fit_handoff_to_budget(
     while len((_render() + "\n").encode("utf-8")) > max_bytes:
         candidates = [
             i for i, (_h, key, body) in enumerate(sections)
-            if key not in (protected_last, protected_first) and sum(1 for ln in body if ln.strip()) > 1
+            if key not in (protected_last, protected_first, TOPIC.casefold()) and sum(1 for ln in body if ln.strip()) > 1
         ]
         if not candidates:
             candidates = [
@@ -912,7 +928,7 @@ def fit_handoff_to_budget(
         excess = rendered_bytes - max_bytes
         shrinkable = [
             i for i, (_h, key, body) in enumerate(sections)
-            if key != protected_last and _body_bytes(body) > 12
+            if key not in (protected_last, TOPIC.casefold()) and _body_bytes(body) > 12
         ]
         if not shrinkable:
             shrinkable = [
@@ -958,6 +974,11 @@ def fit_handoff_to_budget(
     post_problems = validate_handoff_completeness(fitted, required_sections=required_sections)
     if post_problems:
         raise IncompleteHandoffError(post_problems)
+    logging.getLogger(__name__).info(
+        "handoff bytes=%d->%d pruned=%s", len((cleaned + "\n").encode()), final_bytes,
+        [sections[i][1] if sections[i][1] in {s.casefold() for s in DEFAULT_SECTIONS}
+         else i for i in sorted(pruned_indices)],
+    )
     return fitted
 
 
@@ -986,6 +1007,7 @@ def write_project_handoff(
             old_text = target.path.read_text(encoding="utf-8", errors="replace")
 
         if old_text is not None and old_text.strip():
+            old_text = redact_text(old_text)
             day = _extract_handoff_date(old_text)
             archive_path = target.archive_dir / f"{target.archive_prefix}{day.isoformat()}.md"
             if archive_path.is_file():
@@ -995,6 +1017,10 @@ def write_project_handoff(
             else:
                 atomic_write_text(archive_path, old_text)
 
+        if len((cleaned + "\n").encode()) > max_bytes:
+            stamp = time.time_ns()
+            full_path = target.archive_dir / f"{target.archive_prefix}full-{stamp}.md"
+            atomic_write_text(full_path, cleaned + "\n")
         atomic_write_text(target.path, final_text)
     return final_bytes
 
@@ -1170,13 +1196,21 @@ def run_auto_handoff(
             report.projects.append(outcome)
             continue
 
-        digest = combine_session_digests(items)
+        included = []
+        token = digest_stats.set(outcome.digest)
+        try:
+            digest = combine_session_digests(items, max_chars=cfg.digest_max_chars, included=included)
+        finally:
+            digest_stats.reset(token)
+        outcome.digest.skipped_sessions = len(items) - len(included)
         if not digest:
             skipped["empty_digest"] += len(items)
             outcome.error = "пустой дайджест сессий (нет реплик user/assistant)"
             report.projects.append(outcome)
             continue
 
+        # Only mark sessions actually represented in this digest as processed.
+        items = list(reversed(included))
         old_handoff: str | None = None
         if target.path.is_file():
             try:

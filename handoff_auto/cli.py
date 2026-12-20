@@ -76,6 +76,12 @@ def cmd_handoff_auto(args: argparse.Namespace) -> int:
                 f"  - {proj.slug} [{', '.join(adapters_list)}] ({len(proj.sessions)} сесс.) → "
                 f"{status} ({proj.target_path})"
             )
+            if any(vars(proj.digest).values()):
+                print(
+                    f"    дайджест: отброшено реплик {proj.digest.dropped_messages}, "
+                    f"сокращено {proj.digest.shortened_messages}, "
+                    f"пропущено сессий {proj.digest.skipped_sessions}"
+                )
             if proj.archived_sessions:
                 print(f"    архивировано: {', '.join(proj.archived_sessions)}")
             for deferred in proj.deferred_sessions:

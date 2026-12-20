@@ -948,6 +948,123 @@ class HandoffAutoTests(unittest.TestCase):
             self.assertIn("length_truncated", report_len.errors[0]["error"])
             self.assertEqual(handoff_path.read_text(encoding="utf-8"), original_handoff)
 
+    def test_digest_budget_and_counts(self):
+        from handoff_auto.core import load_auto_config
+        from handoff_auto.models import digest_stats
+        from handoff_auto.core import read_state
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            _, _, demo = _write_oneam_env(home, max_bytes=12000)
+            path = home / ".config/oneam/config.json"
+            config = json.loads(path.read_text())
+            for value in (None, False, -1, "123", 0, 320):
+                config["digest_max_chars"] = value
+                path.write_text(json.dumps(config))
+                cfg = load_auto_config(home=home)
+                self.assertEqual(cfg.digest_max_chars, 320 if value == 320 else 10000)
+                self.assertEqual(cfg.max_bytes, 12000)
+
+            source = home / "session.jsonl"
+            texts = ["старый вопрос", "старый ответ", "ещё вопрос", "ответ", "тема", "А" * 2007]
+            source.write_text("\n".join(json.dumps({
+                "type": "event_msg",
+                "payload": {"type": "agent_message" if i % 2 else "user_message", "message": text},
+            }) for i, text in enumerate(texts)), encoding="utf-8")
+            adapter = CodexAdapter(home=home)
+            adapter.is_available = lambda: True
+            adapter.list_idle_sessions = lambda *a, **kw: [
+                IdleSession("codex", str(i), str(demo), 100 + i, source_path=str(source))
+                for i in range(2)
+            ]
+            seen = []
+
+            def generate(slug, old, digest, limit, latest):
+                seen.append(digest)
+                return "## Дата/ветка\n- main\n## Состояние сейчас\n- тест\n## Принятые решения\n- нет\n" \
+                       "## В работе\n- тест\n## Ограничения/нельзя\n- нет\n## Следующий шаг\n- тест"
+
+            report = run_auto_handoff(home=home, adapters=[adapter], generator=generate,
+                                      apply=True, no_archive=True, now=1800000000)
+            self.assertEqual(report.errors, [])
+            self.assertLessEqual(len(seen[0]), 320)
+            self.assertIn("тема", seen[0])
+            self.assertEqual(report.projects[0].to_dict()["digest"], {
+                "dropped_messages": 2, "shortened_messages": 1, "skipped_sessions": 1,
+            })
+            self.assertIsNone(digest_stats.get())
+            self.assertEqual(read_state(cfg.state_file), {"codex:1": 101})
+
+    def test_recent_topic_reaches_session_start(self):
+        from unittest.mock import patch
+        from handoff import resolve_session_context
+        from handoff_auto.core import load_auto_config, resolve_handoff_target, write_project_handoff
+        from handoff_auto.models import build_bounded_digest
+
+        from handoff_auto.core import combine_session_digests
+        start, end = "Макет А", "Макет Б. Статусы неизвестны."
+        answer = start + "я" * (2007 - len(start + end)) + end
+        self.assertEqual(len(answer), 2007)
+        turns = [("user", "Что готово?"), ("assistant", "Проверяем."),
+                 ("user", "Какие ещё проекты?"), ("assistant", answer)]
+        digest = build_bounded_digest([("assistant", "х" * 20000)] + turns)
+        for _, body in turns:
+            self.assertIn(body, digest)
+        short = build_bounded_digest(turns, max_chars=250)
+        for part in ("Какие ещё проекты?", "Макет А", "…", "Статусы неизвестны."):
+            self.assertIn(part, short)
+        self.assertLessEqual(len(short), 250)
+
+        topic = "Какие ещё проекты? Макет А и Макет Б. Статусы неизвестны. Выбора пока нет."
+        for limit in (8000, 12000):
+            with self.subTest(limit=limit), tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp)
+                _, _, demo = _write_oneam_env(home, max_bytes=limit)
+                cfg = load_auto_config(home=home)
+                target = resolve_handoff_target(cfg, "demo")
+                old = "п" * 3700 + " --token sample_private_value"
+                target.path.write_text(old, encoding="utf-8")
+                generated = (
+                    "# Handoff: demo\n## Дата/ветка\n- main\n"
+                    "## Последняя тема разговора\n" + topic.replace(". ", ".\n") +
+                    "\n## Состояние сейчас\n" + "- старые данные\n" * 500 +
+                    "- хвост --token sample_private_value\n## Принятые решения\n- нет\n"
+                    "## В работе\n- поиск\n## Ограничения/нельзя\n- нет\n## Следующий шаг\n- выбрать"
+                )
+                source = home / "session.jsonl"
+                source.write_text("\n".join(json.dumps({
+                    "type": "event_msg",
+                    "payload": {"type": kind + "_message", "message": body},
+                }) for kind, body in [("user" if r == "user" else "agent", t) for r, t in turns]),
+                    encoding="utf-8")
+                session = IdleSession("codex", "demo", str(demo), 123456, source_path=str(source))
+                merged = combine_session_digests([(CodexAdapter(home=home), session)])
+                gen = make_rig_generator(home=home, rig_url="http://localhost", rig_model="local")
+                with patch("handoff_auto.core.ask_rig") as ask:
+                    ask.return_value.content = generated
+                    generated = gen("demo", old, merged, limit, None)
+                    self.assertIn(answer, ask.call_args.args[0])
+                    self.assertIn("Последняя тема разговора", ask.call_args.kwargs["system_prompt"])
+                    ask.return_value.content = generated.replace("## Последняя тема разговора", "## Итог")
+                    with self.assertRaises(IncompleteHandoffError):
+                        gen("demo", old, merged, limit, None)
+                with self.assertLogs("handoff_auto.core", level="INFO") as logs:
+                    size = write_project_handoff(target, generated, max_bytes=cfg.max_bytes)
+                self.assertNotIn("Макет", str(logs.output))
+                self.assertEqual(size, target.path.stat().st_size)
+                self.assertLessEqual(size, limit)
+                with patch("pathlib.Path.home", return_value=home), \
+                     patch("handoff.resolve_github_issues", return_value=None), \
+                     patch("handoff.resolve_bridge_inbox", return_value=None), \
+                     patch("handoff.resolve_kanban_inbox", return_value=None):
+                    context, notice, _ = resolve_session_context(demo)
+                self.assertIsNone(notice)
+                self.assertIn(topic, context.replace("\n", " "))
+                archives = [p.read_text(encoding="utf-8") for p in target.archive_dir.glob("*.md")]
+                self.assertEqual(len(archives), 2)
+                self.assertIn("хвост", "".join(archives))
+                self.assertNotIn("sample_private_value", "".join(archives) + context)
+
     def test_fit_handoff_preserves_next_step_and_prompt_pruning(self) -> None:
         # Realistic oversized handoff where middle sections bloat past max_bytes
         bloated = (
@@ -1002,7 +1119,7 @@ class HandoffAutoTests(unittest.TestCase):
             def capture_opener(req, timeout):
                 payload = json.loads(req.data.decode("utf-8"))
                 captured_prompts.append(payload["messages"][0]["content"])
-                return _FakeResp(fitted)
+                return _FakeResp("## Последняя тема разговора\n- Итог\n" + fitted)
 
             gen = make_rig_generator(
                 home=home,
