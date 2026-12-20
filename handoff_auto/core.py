@@ -725,6 +725,7 @@ def make_rig_generator(
             base_url=rig_url,
             model=rig_model,
             lane="background",
+            profile="summary",
             timeout_sec=timeout_sec,
         )
         heading = f"# Handoff: {slug}"

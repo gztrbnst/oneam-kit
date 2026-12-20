@@ -12,14 +12,16 @@ param(
     [string]$Lane = 'interactive',
     [ValidateSet('', 'none', 'low', 'medium', 'high')]
     [string]$ReasoningEffort = '',
-    [int]$MaxTokens = 8192,
+    [int]$MaxTokens = 0,
     [double]$TimeoutMinutes = 3,
     [Nullable[double]]$Temperature = $null,
     [string]$Model = '',
     [string]$BaseUrl = '',
     [string]$EnvFile = '',
     [int]$RetryOnLength = 0,
-    [switch]$Json
+    [switch]$Json,
+    [ValidateSet('summary', 'extract', 'interactive', 'review')]
+    [string]$TaskProfile
 )
 
 $ErrorActionPreference = 'Stop'
@@ -32,7 +34,9 @@ $python = Get-Command python -ErrorAction SilentlyContinue
 if (-not $python) { $python = Get-Command python3 -ErrorAction SilentlyContinue }
 if (-not $python) { throw 'Python 3 not found in PATH' }
 
-$cliArgs = @('-X', 'utf8', $oneamBin, 'rig', 'ask', '--lane', $Lane, '--max-tokens', "$MaxTokens")
+$cliArgs = @('-X', 'utf8', $oneamBin, 'rig', 'ask', '--lane', $Lane)
+if ($TaskProfile) { $cliArgs += @('--profile', $TaskProfile) }
+if ($PSBoundParameters.ContainsKey('MaxTokens')) { $cliArgs += @('--max-tokens', "$MaxTokens") }
 $timeoutSec = [math]::Max(1, [int][math]::Round($TimeoutMinutes * 60))
 $cliArgs += @('--timeout', "$timeoutSec")
 

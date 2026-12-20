@@ -40,6 +40,42 @@ class _FakeResponse:
 
 
 class RigClientUnitTests(unittest.TestCase):
+    def test_profiles_and_overrides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def config(**kw):
+                return load_rig_config(env={}, home=Path(tmp), **kw)
+
+            for opts, expected in [
+                ({}, ("low", 16384)),
+                ({"lane": "background"}, ("low", 8192)),
+                ({"profile": "summary"}, ("low", 8192)),
+                ({"profile": "extract"}, ("none", 4096)),
+                ({"profile": "review"}, ("high", 32768)),
+                ({"profile": "interactive", "lane": "background"}, ("low", 16384)),
+                ({"profile": "review", "reasoning_effort": "none", "max_tokens": 777}, ("none", 777)),
+            ]:
+                cfg = config(**opts)
+                self.assertEqual((cfg.reasoning_effort, cfg.max_tokens), expected)
+            with self.assertRaises(RigError):
+                config(profile="unknown")
+
+    def test_explicit_none_survives_retry_and_unset_stays_absent(self):
+        for effort in ("none", None):
+            seen = []
+
+            def opener(req, timeout):
+                seen.append(json.loads(req.data))
+                finish = "length" if len(seen) == 1 else "stop"
+                return _FakeResponse({"choices": [{"finish_reason": finish, "message": {"content": "ok"}}]})
+
+            ask_rig("test", RigConfig(reasoning_effort=effort, max_tokens=8),
+                    opener=opener, retry_on_length_max_tokens=16, fail_on_length=True)
+            self.assertEqual([x["max_tokens"] for x in seen], [8, 16])
+            for body in seen:
+                self.assertEqual("reasoning_effort" in body, effort is not None)
+                self.assertEqual(body.get("reasoning_effort"), effort)
+
+
     def test_parse_env_file_and_config_priority(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -18,6 +18,12 @@ from urllib.request import Request, urlopen
 DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
 DEFAULT_MODEL = "local"
 DEFAULT_MAX_TOKENS = 8192
+TASK_PROFILES = {
+    "summary": ("low", DEFAULT_MAX_TOKENS),
+    "extract": ("none", 4096),
+    "interactive": ("low", 16384),
+    "review": ("high", 32768),
+}
 DEFAULT_TIMEOUT_SEC = 180.0
 VALID_LANES = ("interactive", "background")
 VALID_REASONING_EFFORTS = ("none", "low", "medium", "high")
@@ -190,6 +196,7 @@ def load_rig_config(
     api_key: str | None = None,
     model: str | None = None,
     lane: str | None = None,
+    profile: str | None = None,
     reasoning_effort: str | None = None,
     max_tokens: int | None = None,
     temperature: float | None = None,
@@ -240,7 +247,12 @@ def load_rig_config(
     if resolved_lane not in VALID_LANES:
         raise RigError("config_error", f"неизвестная дорожка lane={resolved_lane!r}; допустимы {VALID_LANES}")
 
-    resolved_effort = reasoning_effort
+    if profile is None:
+        profile = "summary" if resolved_lane == "background" else "interactive"
+    if profile not in TASK_PROFILES:
+        raise RigError("config_error", f"неизвестный профиль {profile!r}")
+    default_effort, default_tokens = TASK_PROFILES[profile]
+    resolved_effort = default_effort if reasoning_effort is None else reasoning_effort
     if resolved_effort is not None:
         resolved_effort = resolved_effort.strip().lower()
         if resolved_effort not in VALID_REASONING_EFFORTS:
@@ -249,7 +261,7 @@ def load_rig_config(
                 f"неизвестный reasoning_effort={resolved_effort!r}; допустимы {VALID_REASONING_EFFORTS}",
             )
 
-    resolved_max_tokens = DEFAULT_MAX_TOKENS if max_tokens is None else int(max_tokens)
+    resolved_max_tokens = default_tokens if max_tokens is None else int(max_tokens)
     if resolved_max_tokens < 1:
         raise RigError("config_error", "max_tokens должен быть положительным целым")
 
@@ -434,7 +446,7 @@ def _single_ask(
     }
     if config.temperature is not None:
         body_obj["temperature"] = config.temperature
-    if config.reasoning_effort is not None and config.reasoning_effort != "none":
+    if config.reasoning_effort is not None:
         body_obj["reasoning_effort"] = config.reasoning_effort
 
     data = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")

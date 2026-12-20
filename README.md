@@ -100,8 +100,19 @@ oneam kanban webhook-serve --host 127.0.0.1 --port 8765 --recipient coordinator
 Универсальный клиент для любых OpenAI-совместимых локальных эндпоинтов (`llama.cpp`, `vLLM`, `Ollama`, `LM Studio` и др.):
 ```sh
 oneam rig health --json
-oneam rig ask --prompt "Суммаризируй лог" --input-file ./run.log --max-tokens 8192 --out-file ./summary.md
+oneam rig ask --profile summary --prompt "Суммаризируй лог" --input-file ./run.log --max-tokens 8192 --out-file ./summary.md
 ```
+
+Профили для `oneam rig ask --profile` и PowerShell `-TaskProfile` задают глубину рассуждений и лимит ответа.
+
+| Профиль | Задачи | reasoning_effort | max_tokens |
+|---|---|---|---:|
+| summary | Сводки и auto-handoff | low | 8192 |
+| extract | Извлечение и классификация | none | 4096 |
+| interactive | Интерактивные роли | low | 16384 |
+| review | Анализ и ревью | high | 32768 |
+
+Без профиля дорожка background выбирает summary, остальные запросы используют interactive. Для классификации и ревью укажите профиль явно. Параметры `--reasoning-effort` и `--max-tokens` по отдельности переопределяют профиль. Значение `none` передаётся серверу явно. Auto-handoff при обрезке повторяет запрос один раз с лимитом 16384.
 Приоритет конфигурации: CLI-флаги → переменные окружения (`ONEAM_RIG_URL`, `ONEAM_RIG_API_KEY`, `ONEAM_RIG_MODEL`) → `~/.config/oneam/rig.env` → `~/.config/oneam/config.json` (`rig`) → `http://127.0.0.1:8080/v1`. Для Windows есть PowerShell-обёртка `rig_client/ask-rig.ps1`.
 
 ### Контракт адаптеров (`oneam adapter`)

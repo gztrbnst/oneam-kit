@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 
 from .client import (
-    DEFAULT_MAX_TOKENS,
+    TASK_PROFILES,
     VALID_LANES,
     VALID_REASONING_EFFORTS,
     RigError,
@@ -95,6 +95,7 @@ def cmd_ask(args: argparse.Namespace) -> int:
             api_key=args.api_key,
             model=args.model,
             lane=args.lane,
+            profile=args.profile,
             reasoning_effort=args.reasoning_effort,
             max_tokens=args.max_tokens,
             temperature=args.temperature,
@@ -146,8 +147,12 @@ def register_rig_subparser(subparsers: argparse._SubParsersAction) -> None:
     sys_group.add_argument("--system", help="system prompt")
     sys_group.add_argument("--system-file", type=Path, help="файл с system prompt")
     ask_parser.add_argument("--out-file", type=Path, help="сохранить ответ в файл (UTF-8 без BOM)")
+    ask_parser.add_argument(
+        "--profile", choices=tuple(TASK_PROFILES),
+        help="профиль задачи (по умолчанию summary для background, иначе interactive)",
+    )
     ask_parser.add_argument("--reasoning-effort", choices=VALID_REASONING_EFFORTS, help="глубина рассуждений")
-    ask_parser.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS, help="максимум выходных токенов")
+    ask_parser.add_argument("--max-tokens", type=int, help="максимум выходных токенов вместо значения профиля")
     ask_parser.add_argument("--temperature", type=float, help="температура генерации")
     ask_parser.add_argument(
         "--retry-on-length",
