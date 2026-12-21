@@ -15,6 +15,8 @@ from urllib.error import HTTPError
 from urllib.parse import unquote, urlsplit
 from urllib.request import Request, urlopen
 
+from adapters.handoff import load_config
+
 from ..models import (
     ArchiveResult,
     DEFAULT_DIGEST_MAX_CHARS,
@@ -136,6 +138,7 @@ class AntigravityAdapter(SessionAdapter):
     ) -> None:
         self._env = os.environ if env is None else env
         self._home = (home or Path.home()).expanduser()
+        self.local_only = load_config(self._home).get("antigravity_local_only") is True
         self._brain_dir = (
             brain_dir
             or Path(self._env.get("AGY_BRAIN_DIR") or (self._home / ".gemini/antigravity/brain"))
@@ -151,6 +154,8 @@ class AntigravityAdapter(SessionAdapter):
         self._rpc_all_cache: dict[str, dict[str, Any]] | None = None
 
     def has_rpc(self) -> bool:
+        if self.local_only:
+            return False
         if self._rpc_caller is not None:
             return True
         return bool(self._env.get("ANTIGRAVITY_LS_ADDRESS") and self._env.get("ANTIGRAVITY_CSRF_TOKEN"))
@@ -416,6 +421,8 @@ class AntigravityAdapter(SessionAdapter):
         return build_bounded_digest(messages, max_chars=max_chars)
 
     def archive_session(self, session: IdleSession) -> ArchiveResult:
+        if self.local_only:
+            return ArchiveResult(archived=False, reason="local_only")
         if not self.has_rpc():
             return ArchiveResult(archived=False, reason="rpc_unavailable", deferred=True)
         self._call_rpc(

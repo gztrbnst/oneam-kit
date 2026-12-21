@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
+import hashlib
 import json
 import logging
 import os
@@ -25,7 +26,8 @@ from handoff import (  # noqa: E402
     load_config as load_oneam_config,
     positive_int,
     scope_directory,
-    workspace_slug,
+    configured_handoff_paths,
+    route_handoff,
 )
 from rig_client.client import (  # noqa: E402
     ask_rig,
@@ -33,7 +35,7 @@ from rig_client.client import (  # noqa: E402
     load_rig_config,
 )
 
-from .adapters import build_adapters
+from .adapters import CodexAdapter, build_adapters
 from .models import (
     DEFAULT_DIGEST_MAX_CHARS,
     DEFAULT_IDLE_MINUTES,
@@ -205,6 +207,7 @@ class AutoHandoffConfig:
     targets: dict[str, HandoffTarget]
     state_file: Path
     pending_archive_file: Path
+    lanes: dict[str, tuple[str, ...]] = field(default_factory=dict)
     digest_max_chars: int = DEFAULT_DIGEST_MAX_CHARS
 
 
@@ -318,20 +321,15 @@ def _directory_lock(directory: Path) -> Iterator[None]:
     lock_path = directory / ".oneam-handoff.lock"
     with lock_path.open("a+b") as handle:
         locked = False
-        try:
-            if os.name == "posix":
-                import fcntl
-
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-                locked = True
-            elif os.name == "nt":
-                import msvcrt
-
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-                locked = True
-        except OSError:
-            locked = False
+        if os.name == "posix":
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            locked = True
+        elif os.name == "nt":
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            locked = True
         try:
             yield
         finally:
@@ -388,17 +386,7 @@ def load_auto_config(
     projects_dir = Path(raw_cfg.get("projects_dir") or (resolved_home / "projects")).expanduser().resolve()
     max_bytes = positive_int(raw_cfg, "handoff_max_bytes", DEFAULT_MAX_BYTES)
 
-    contours: list[tuple[str, Path]] = []
-    raw_contours = raw_cfg.get("handoff_contours", [])
-    if isinstance(raw_contours, list):
-        for item in raw_contours:
-            value = item.get("path") if isinstance(item, dict) else item
-            if not isinstance(value, str) or not value or "\x00" in value:
-                continue
-            path = Path(value).expanduser().resolve()
-            name = item.get("name") if isinstance(item, dict) else None
-            slug = name.strip().lower() if isinstance(name, str) and name.strip() else workspace_slug(path, root)
-            contours.append((slug, path))
+    contours = tuple(configured_handoff_paths(raw_cfg, root))
 
     targets: dict[str, HandoffTarget] = {}
     raw_targets = raw_cfg.get("handoff_targets", {})
@@ -444,7 +432,17 @@ def load_auto_config(
         pending_archive_file
         or default_pending_archive_file(resolved_home, env_map, state_file=state_file)
     ).expanduser()
+    lanes = {}
+    raw_lanes = raw_cfg.get("handoff_lanes")
+    if isinstance(raw_lanes, dict):
+        for name, owners in raw_lanes.items():
+            if isinstance(owners, list) and owners and all(
+                isinstance(x, str) and re.fullmatch("[a-z0-9_-]+", x) and x != "project"
+                for x in owners
+            ):
+                lanes[name] = tuple(dict.fromkeys(owners))
     return AutoHandoffConfig(
+        lanes=lanes,
         home=resolved_home,
         root=root,
         scope_dir=scope_dir,
@@ -482,14 +480,6 @@ def _safe_resolve(raw_path: str) -> Path | None:
         return None
 
 
-def _is_relative_to(path: Path, parent: Path) -> bool:
-    try:
-        path.relative_to(parent)
-        return True
-    except ValueError:
-        return False
-
-
 def resolve_session_slug(session: IdleSession, cfg: AutoHandoffConfig) -> str | None:
     """Map a session's explicit project_slug or cwd/workspace_paths to a OneAM project slug."""
     explicit_slug = session.extra.get("project_slug") if isinstance(session.extra, dict) else None
@@ -507,21 +497,16 @@ def resolve_session_slug(session: IdleSession, cfg: AutoHandoffConfig) -> str | 
             if isinstance(p, str) and p not in candidates:
                 candidates.append(p)
 
+    found = set()
     for raw in candidates:
         resolved = _safe_resolve(raw)
         if resolved is None:
             continue
-        if resolved == cfg.root:
-            return "hq"
-        for contour_slug, contour_path in cfg.contours:
-            if resolved == contour_path or _is_relative_to(resolved, contour_path):
-                return contour_slug
-        if resolved != cfg.projects_dir and _is_relative_to(resolved, cfg.projects_dir):
-            rel = resolved.relative_to(cfg.projects_dir)
-            if rel.parts:
-                project_root = cfg.projects_dir / rel.parts[0]
-                return workspace_slug(project_root, cfg.root)
-    return None
+        slug = route_handoff(resolved, cfg.root, cfg.contours, cfg.projects_dir)
+        if slug:
+            found.add(slug)
+    # A multi-root AGY window has no reliable active directory in the transcript.
+    return next(iter(found)) if len(found) == 1 else None
 
 
 def read_state(path: Path) -> dict[str, float]:
@@ -637,10 +622,13 @@ def stale_pending_archive_entries(
     path: Path,
     *,
     max_age_hours: float = PENDING_ARCHIVE_MAX_AGE_HOURS,
+    exclude_adapter: str | None = None,
     now: float | None = None,
 ) -> tuple[int, int]:
     """Return (stale_count, total_count) for pending-archive.json entries older than max_age_hours."""
     entries = read_pending_archive(path)
+    if exclude_adapter:
+        entries = {k: v for k, v in entries.items() if v["adapter"] != exclude_adapter}
     if not entries:
         return 0, 0
     now_ts = time.time() if now is None else float(now)
@@ -664,6 +652,8 @@ def combine_session_digests(
     remaining = max_chars
 
     for adapter, sess in reversed(ordered):
+        if sections and remaining < min(per_session, 1200):
+            break
         ts = datetime.fromtimestamp(sess.updated_at, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         title_part = f" · {redact_text(sess.title)[:80]}" if sess.title else ""
         header = f"=== [{sess.adapter}] {sess.session_id[:8]} ({ts}){title_part} ===\n"
@@ -983,13 +973,62 @@ def fit_handoff_to_budget(
     return fitted
 
 
+def _activity_path(target: HandoffTarget) -> Path:
+    return target.path.with_suffix(target.path.suffix + ".activity.json")
+
+
+def _last_activity(target: HandoffTarget, content: bytes) -> float | None:
+    """A manual edit or a legacy buffer has no trustworthy session timestamp."""
+    try:
+        record = json.loads(_activity_path(target).read_text(encoding="utf-8"))
+        if isinstance(record, dict) and record.get("sha256") == hashlib.sha256(content).hexdigest():
+            value = record.get("updated_at")
+            if type(value) in (float, int) and 0 < value < float("inf"):
+                return float(value)
+    except (OSError, ValueError, RecursionError):
+        pass
+    return None
+
+
+_UNSET = object()
+
+
+def _replace_buffer(path: Path, text: str, rollback: ExitStack | None) -> None:
+    """Track provisional writes until the shared handoff is published."""
+    if rollback is None:
+        atomic_write_text(path, text)
+        return
+    try:
+        previous = path.read_bytes().decode("utf-8")
+        stat = path.stat()
+    except FileNotFoundError:
+        previous = None
+
+    def restore():
+        # An editor outside our locking protocol may have saved a newer version.
+        if not path.exists() or path.read_bytes() != text.encode("utf-8"):
+            return
+        if previous is None:
+            path.unlink()
+        else:
+            atomic_write_text(path, previous)
+            # Legacy handoffs without a valid activity record use mtime.
+            os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+    atomic_write_text(path, text)
+    rollback.callback(restore)
+
+
 def write_project_handoff(
     target: HandoffTarget,
     content: str,
     *,
     max_bytes: int,
+    latest_activity: float | None = None,
+    expected: object = _UNSET,
+    publish: Callable[[], None] | None = None,
 ) -> int:
-    """Archive previous handoff (if any) and atomically write the sanitized new one."""
+    """Write a handoff, returning zero if a late continuation went to archive only."""
     cleaned = redact_text(_strip_markdown_fence(content)).strip()
     if not cleaned:
         raise ValueError("сгенерирован пустой handoff")
@@ -1005,11 +1044,28 @@ def write_project_handoff(
     with _directory_lock(target.path.parent):
         old_text: str | None = None
         if target.path.is_file():
-            old_text = target.path.read_text(encoding="utf-8", errors="replace")
+            previous = target.path.read_bytes()
+            old_text = previous.decode("utf-8", errors="replace")
 
+        if expected is not _UNSET and old_text != expected:
+            raise RuntimeError("handoff изменён во время генерации, повторить со свежей версией")
         if old_text is not None and old_text.strip():
             old_text = redact_text(old_text)
             day = _extract_handoff_date(old_text)
+            historical = False
+            if latest_activity is not None:
+                incoming_day = datetime.fromtimestamp(latest_activity, timezone.utc).date()
+                recorded = _last_activity(target, previous)
+                if recorded is not None:
+                    # An absolute instant wins over local dates in the generated text.
+                    historical = latest_activity < recorded
+                else:
+                    header = "".join(old_text.split("## ", 2)[:2])
+                    historical = (latest_activity < target.path.stat().st_mtime
+                                  or (incoming_day < day and day.isoformat() in header
+                                      and datetime.fromtimestamp(latest_activity).date() < day))
+                if historical:
+                    day, old_text = incoming_day, final_text
             archive_path = target.archive_dir / f"{target.archive_prefix}{day.isoformat()}.md"
             if archive_path.is_file():
                 existing_archive = archive_path.read_text(encoding="utf-8", errors="replace")
@@ -1017,12 +1073,24 @@ def write_project_handoff(
                 atomic_write_text(archive_path, existing_archive + section + old_text)
             else:
                 atomic_write_text(archive_path, old_text)
+            if historical:
+                return 0
 
         if len((cleaned + "\n").encode()) > max_bytes:
             stamp = time.time_ns()
             full_path = target.archive_dir / f"{target.archive_prefix}full-{stamp}.md"
             atomic_write_text(full_path, cleaned + "\n")
-        atomic_write_text(target.path, final_text)
+        # Keep the owner lock until the shared write succeeds. All owners of
+        # this project share that lock, so no rebuild sees an uncommitted lane.
+        with ExitStack() as pending:
+            rollback = pending if publish is not None else None
+            _replace_buffer(target.path, final_text, rollback)
+            if latest_activity is not None:
+                record = {"updated_at": latest_activity, "sha256": hashlib.sha256(final_text.encode()).hexdigest()}
+                _replace_buffer(_activity_path(target), json.dumps(record) + "\n", rollback)
+            if publish is not None:
+                publish()
+            pending.pop_all()
     return final_bytes
 
 
@@ -1058,6 +1126,7 @@ def append_session_log(
     handoff_text: str,
     *,
     now: float | None = None,
+    owner: str = "",
 ) -> Path | None:
     """Append a compact immutable 5-10 line entry to Level-2 project log (`log/<slug>.md`)."""
     if target.log_path is None or not items:
@@ -1066,6 +1135,8 @@ def append_session_log(
     now_ts = time.time() if now is None else float(now)
     ts_str = datetime.fromtimestamp(now_ts, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     adapters_used = ", ".join(sorted({sess.adapter for _, sess in items}))
+    if owner:
+        adapters_used += f" · {owner}"
     session_refs: list[str] = []
     for _, sess in items:
         ref = f"`{sess.adapter}:{sess.session_id[:12]}`"
@@ -1106,6 +1177,74 @@ def append_session_log(
     return log_path
 
 
+def _lane(cfg, slug, session):
+    lanes = cfg.lanes.get(slug)
+    if not lanes:
+        return ""
+    if session.adapter == "antigravity" and "agy" in lanes:
+        return "agy"
+    cwd = _safe_resolve(session.cwd) if session.cwd else None
+    if cwd:
+        for key, base in cfg.contours:
+            if key == slug and cwd.is_relative_to(base):
+                parts = cwd.relative_to(base).parts
+                if parts and parts[0].lower() in lanes:
+                    return parts[0].lower()
+    return "project"
+
+
+def _lane_target(target, lane):
+    return HandoffTarget(
+        slug=target.slug, path=target.path.parent / target.slug / (lane + ".md"),
+        archive_dir=target.archive_dir, archive_prefix=f"{target.slug}-{lane}-",
+        log_path=target.log_path, sections=target.sections,
+    )
+
+
+def _read_buffer(target):
+    try:
+        return target.path.read_bytes().decode("utf-8")
+    except FileNotFoundError:
+        return None
+
+
+def _publish_lanes(cfg, target):
+    """Rebuild only the managed block. Never ask a model to merge other owners."""
+    start = "<!-- oneam:owners -->"
+    end = "<!-- /oneam:owners -->"
+    rows = []
+    for owner in (*cfg.lanes[target.slug], "project"):
+        source = _lane_target(target, owner)
+        text = _read_buffer(source)
+        if not text:
+            continue
+        stamp = _last_activity(source, text.encode()) or source.path.stat().st_mtime
+        when = datetime.fromtimestamp(stamp, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        parts = []
+        for heading in ("Состояние сейчас", "Следующий шаг"):
+            values = _extract_section_bullets(text, heading, limit=1)
+            if values:
+                parts.append(values[0].replace(chr(96), "").replace("<!--", ""))
+        rows.append(f"- [{owner}]({target.slug}/{owner}.md) · {when} · " + " → ".join(parts))
+    block = "\n".join([start, "### Последние результаты по исполнителям", *rows, end])
+    current = _read_buffer(target)
+    base = current or ("# Handoff: " + target.slug + "\n\n" + "\n\n".join(
+        f"## {key}\nСм. сводки исполнителей." for key in target.sections))
+    if start in base or end in base:
+        if base.count(start) != 1 or base.count(end) != 1 or base.index(end) < base.index(start):
+            raise ValueError("повреждены границы сводок исполнителей")
+        base = base.split(start)[0] + base.split(end)[1].lstrip("\r\n")
+    head, sep, body = base.partition("## Состояние сейчас")
+    if not sep:
+        raise ValueError("нет секции состояния для сводок исполнителей")
+    budget = cfg.max_bytes - len((block + "\n\n").encode())
+    if len((base.strip() + "\n").encode()) > budget:
+        base = fit_handoff_to_budget(base, budget, required_sections=target.sections)
+        head, sep, body = base.partition("## Состояние сейчас")
+    merged = head + sep + "\n" + block + "\n\n" + body.lstrip("\r\n")
+    return write_project_handoff(target, merged, max_bytes=cfg.max_bytes, expected=current)
+
+
 def run_auto_handoff(
     *,
     idle_minutes: int = DEFAULT_IDLE_MINUTES,
@@ -1140,14 +1279,17 @@ def run_auto_handoff(
     project_filter = {p.strip().lower() for p in (projects or ()) if p and p.strip()}
     now_ts = time.time() if now is None else float(now)
 
-    grouped: dict[str, list[tuple[SessionAdapter, IdleSession]]] = {}
+    grouped: dict[tuple[str, str], list[tuple[SessionAdapter, IdleSession]]] = {}
     for adapter in active_adapters:
         if not adapter.is_available():
             report.adapters_unavailable.append(adapter.name)
             continue
         report.adapters_checked.append(adapter.name)
         try:
-            sessions = adapter.list_idle_sessions(idle_minutes=idle_minutes, now=now_ts)
+            if isinstance(adapter, CodexAdapter):
+                sessions = adapter.list_idle_sessions(idle_minutes=idle_minutes, now=now_ts, state=state)
+            else:
+                sessions = adapter.list_idle_sessions(idle_minutes=idle_minutes, now=now_ts)
         except Exception as exc:
             report.errors.append(
                 {
@@ -1171,7 +1313,12 @@ def run_auto_handoff(
             if project_filter and slug.lower() not in project_filter:
                 skipped["project_filtered"] += 1
                 continue
-            grouped.setdefault(slug, []).append((adapter, sess))
+            # A metadata-only update must not advance the cursor alongside
+            # another productive session in the same project.
+            if isinstance(adapter, CodexAdapter) and not adapter.extract_digest(sess):
+                skipped["empty_digest"] += 1
+                continue
+            grouped.setdefault((slug, _lane(cfg, slug, sess)), []).append((adapter, sess))
 
     effective_generator = generator
     if apply and effective_generator is None:
@@ -1183,9 +1330,10 @@ def run_auto_handoff(
             env=env,
         )
 
-    for slug in sorted(grouped.keys()):
-        items = sorted(grouped[slug], key=lambda pair: pair[1].updated_at)
-        target = resolve_handoff_target(cfg, slug)
+    for slug, lane in sorted(grouped):
+        items = sorted(grouped[slug, lane], key=lambda pair: pair[1].updated_at)
+        shared = resolve_handoff_target(cfg, slug)
+        target = _lane_target(shared, lane) if lane else shared
         outcome = ProjectRunOutcome(
             slug=slug,
             target_path=str(target.path),
@@ -1210,22 +1358,24 @@ def run_auto_handoff(
             report.projects.append(outcome)
             continue
 
-        # Only mark sessions actually represented in this digest as processed.
+        # Only advance cursors and archive sessions represented in the digest.
+        skipped["not_in_digest"] += len(items) - len(included)
         items = list(reversed(included))
-        old_handoff: str | None = None
-        if target.path.is_file():
-            try:
-                old_handoff = target.path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                old_handoff = None
-
+        outcome.sessions = [sess.to_dict() for _, sess in items]
         latest_activity = max(sess.updated_at for _, sess in items)
 
         # Invariant: generate + write handoff MUST succeed before archiving any session.
         try:
             assert effective_generator is not None
+            old_handoff = _read_buffer(target)
+            if lane:
+                digest = f"Исполнитель {lane}. Только его результаты.\n" + digest
             generated = effective_generator(slug, old_handoff, digest, cfg.max_bytes, latest_activity)
-            written_bytes = write_project_handoff(target, generated, max_bytes=cfg.max_bytes)
+            written_bytes = write_project_handoff(
+                target, generated, max_bytes=cfg.max_bytes, latest_activity=latest_activity,
+                expected=old_handoff,
+                publish=(lambda: _publish_lanes(cfg, shared)) if lane else None,
+            )
         except Exception as exc:
             err_msg = f"{type(exc).__name__}: {exc}"
             outcome.error = err_msg
@@ -1233,26 +1383,32 @@ def run_auto_handoff(
             report.projects.append(outcome)
             continue
 
-        outcome.handoff_written = True
+        outcome.handoff_written = written_bytes > 0
         outcome.handoff_bytes = written_bytes
         report.handed_off += 1
 
         try:
-            log_file = append_session_log(target, items, generated, now=now_ts)
+            log_file = append_session_log(target, items, generated, now=now_ts, owner=lane)
             if log_file is not None:
                 outcome.log_path = str(log_file)
                 outcome.log_appended = True
         except OSError as exc:
             report.errors.append({"stage": "log", "project": slug, "error": f"{type(exc).__name__}: {exc}"})
+            report.projects.append(outcome)
+            continue
 
         try:
             record_state(cfg.state_file, [sess for _, sess in items])
         except OSError as exc:
             report.errors.append({"stage": "state", "project": slug, "error": f"{type(exc).__name__}: {exc}"})
+            report.projects.append(outcome)
+            continue
 
         deferred_to_enqueue: list[dict[str, Any]] = []
         if not no_archive:
             for adapter, sess in items:
+                if getattr(adapter, "local_only", False):
+                    continue
                 try:
                     res = adapter.archive_session(sess)
                 except Exception as exc:
@@ -1348,6 +1504,9 @@ def run_prune_pending_archives(
         if adapter is None:
             continue
 
+        if getattr(adapter, "local_only", False):
+            report.items.append({"session": key, "action": "skipped", "reason": "local_only"})
+            continue
         report.checked += 1
         session_id = entry["session_id"]
         handed_off_at = float(entry["handed_off_at"])

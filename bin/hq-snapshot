@@ -29,7 +29,7 @@ from bridge.http_transport import (
     DEFAULT_HTTP_HOST, DEFAULT_HTTP_PORT, PendingFilterUnsupported, RemoteSessionBridge,
 )
 from bridge.store import resolve_agent_id
-from handoff import detect_github_repo, issue_labels, issue_order, load_config, workspace_slug
+from handoff import detect_github_repo, issue_labels, issue_order, load_config, handoff_slug
 
 DEFAULT_ROOT = Path.home() / "OneAM"
 DEFAULT_SCOPE = "personal"
@@ -214,7 +214,7 @@ def contour_lines(contours, root, scope, now):
         name = (contour.get("name") if isinstance(contour, dict) else None) or path.name or str(path)
         prefix = f"- **{compact(name)}**"
         candidates = [path / "handoff.md", path / "HANDOFF.md"]
-        slug = workspace_slug(path, root)
+        slug = handoff_slug(path, {"handoff_contours": contours}, root)
         if slug:
             candidates.append(root / scope / "handoffs" / f"{slug}.md")
         for candidate in candidates:

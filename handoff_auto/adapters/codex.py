@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import closing
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -83,6 +84,7 @@ class CodexAdapter(SessionAdapter):
         idle_minutes: int = DEFAULT_IDLE_MINUTES,
         *,
         now: float | None = None,
+        state: Mapping[str, float] | None = None,
     ) -> list[IdleSession]:
         if not self._db_path.is_file():
             return []
@@ -104,9 +106,14 @@ class CodexAdapter(SessionAdapter):
             for col in ("title", "is_pinned", "attached_thread_parent_id"):
                 optional_cols.append(col if col in columns else f"NULL AS {col}")
 
+            # Never import arbitrary archived chats. Only resume a known handoff.
+            resume = bool(state) and "archived_at" in columns
+            if resume:
+                optional_cols.append("archived_at")
             query = (
-                f"SELECT id, rollout_path, cwd, updated_at, {', '.join(optional_cols)} "
+                f"SELECT id, rollout_path, cwd, updated_at, archived, {', '.join(optional_cols)} "
                 "FROM threads WHERE archived = 0"
+                + (" OR (archived = 1 AND archived_at IS NOT NULL)" if resume else "")
             )
             for row in conn.execute(query):
                 thread_id = str(row["id"] or "").strip()
@@ -122,6 +129,16 @@ class CodexAdapter(SessionAdapter):
                 if now_ts - updated_at < min_idle_sec:
                     continue
 
+                extra = {}
+                done = (state or {}).get(f"{self.name}:{thread_id}")
+                if row["archived"]:
+                    archived = _normalize_epoch(row["archived_at"])
+                    if done is None or archived is None or updated_at <= max(done, archived):
+                        continue
+                    extra = {"since": done, "archived_at": archived}
+                elif done is not None and updated_at > done:
+                    extra = {"since": done}
+
                 rollout_path = str(row["rollout_path"] or "").strip() or None
                 raw_cwd = str(row["cwd"] or "").strip()
                 cwd = strip_win_extended_prefix(raw_cwd) if raw_cwd else None
@@ -132,7 +149,8 @@ class CodexAdapter(SessionAdapter):
                         session_id=thread_id,
                         cwd=cwd,
                         updated_at=updated_at,
-                        title=title,
+                        title="" if extra else title,
+                        extra=extra,
                         source_path=rollout_path,
                     )
                 )
@@ -150,6 +168,12 @@ class CodexAdapter(SessionAdapter):
         if not path.is_file():
             return ""
 
+        since = session.extra.get("since")
+        # SQLite usually stores seconds. Millisecond databases retain precision.
+        lower = int(since) + 1 if since is not None and float(since).is_integer() else since
+        upper = session.updated_at
+        dated = False
+        commentary: set[int] = set()
         primary_messages: list[tuple[str, str]] = []
         fallback_messages: list[tuple[str, str]] = []
         try:
@@ -161,6 +185,26 @@ class CodexAdapter(SessionAdapter):
                         continue
                     if not isinstance(entry, dict):
                         continue
+                    if since is not None:
+                        raw = entry.get("timestamp")
+                        try:
+                            if isinstance(raw, str):
+                                stamp = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                                if stamp.tzinfo is None:
+                                    continue
+                                ts = stamp.timestamp()
+                            else:
+                                ts = _normalize_epoch(raw)
+                        except (ValueError, OverflowError, OSError):
+                            continue
+                        # SQLite records whole seconds, rollouts include fractions.
+                        # Exclude the entire already handed-off second.
+                        if ts is not None:
+                            dated = True
+                        if ts is None or ts <= since or ts < lower:
+                            continue
+                        if ts > upper and (not float(upper).is_integer() or ts >= upper + 1):
+                            continue
                     entry_type = entry.get("type")
                     payload = entry.get("payload")
                     if not isinstance(payload, dict):
@@ -174,6 +218,8 @@ class CodexAdapter(SessionAdapter):
                             continue
                         text = _extract_codex_content(payload.get("content")).strip()
                         if text:
+                            if role == "assistant" and payload.get("phase") == "commentary":
+                                commentary.add(len(primary_messages))
                             primary_messages.append((role, text))
                     elif entry_type == "event_msg":
                         ev_type = payload.get("type")
@@ -188,12 +234,24 @@ class CodexAdapter(SessionAdapter):
         except OSError:
             return ""
 
+        # Legacy open threads can have entirely undated rollouts.
+        # Never replay an undated archive.
+        if since is not None and not dated and "archived_at" not in session.extra:
+            from dataclasses import replace
+            return self.extract_digest(replace(session, extra={}), max_chars=max_chars)
         chosen = primary_messages if primary_messages else fallback_messages
+        # Long continuations can lose early outcomes to progress chatter.
+        if since is not None and commentary and sum(len(t) + 12 for _, t in chosen) > max_chars:
+            outcomes = [msg for i, msg in enumerate(chosen) if i not in commentary]
+            if any(role == "assistant" for role, _ in outcomes):
+                chosen = outcomes
         return build_bounded_digest(chosen, max_chars=max_chars)
 
     def archive_session(self, session: IdleSession) -> ArchiveResult:
         if not self._db_path.is_file():
             return ArchiveResult(archived=False, reason="db_not_found")
+        if "archived_at" in session.extra:
+            return ArchiveResult(archived=True, reason="already_archived")
         now_sec = int(time.time())
         with closing(sqlite3.connect(str(self._db_path), timeout=5.0)) as conn:
             cursor = conn.execute(

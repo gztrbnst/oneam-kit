@@ -18,8 +18,8 @@ def main():
             cwd = payload.get("cwd")
             workspace = Path(cwd) if isinstance(cwd, str) and cwd else Path.cwd()
             fresh, notice, issues = resolve_session_context(workspace)
-            warn = notice if (not fresh and notice and "Handoff " in notice) else None
-            context = "\n\n".join(part for part in (fresh or warn, issues) if part)
+            warn = notice if notice and (notice.startswith("OneAM · ") or "Handoff " in notice) else None
+            context = "\n\n".join(part for part in (warn, fresh, issues) if part)
             if context:
                 result = {
                     "hookSpecificOutput": {

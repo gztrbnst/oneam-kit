@@ -84,6 +84,49 @@ def workspace_slug(workspace, root):
     return "ws-" + hashlib.sha1(str(workspace).encode("utf-8")).hexdigest()[:8]
 
 
+def configured_handoff_paths(config, root):
+    items = config.get("handoff_contours", [])
+    for item in items if isinstance(items, list) else ():
+        value = item.get("path") if isinstance(item, dict) else item
+        if not isinstance(value, str) or not value or "\x00" in value:
+            continue
+        name = item.get("name") if isinstance(item, dict) else None
+        try:
+            path = Path(value).expanduser().resolve()
+        except (ValueError, OSError, RuntimeError):
+            continue
+        slug = name.strip().lower() if isinstance(name, str) else ""
+        if not slug:
+            slug = workspace_slug(path, root)
+        if slug not in (".", "..") and not re.search(r'[\\/:\x00]', slug):
+            yield slug, path
+
+
+def route_handoff(workspace, root, contours, projects_dir):
+    """Use the most specific configured directory. Unknown auto sessions stay out."""
+    if workspace == root:
+        return "hq"
+    match = max(
+        ((slug, path) for slug, path in contours if workspace.is_relative_to(path)),
+        key=lambda pair: len(pair[1].parts), default=None,
+    )
+    if match:
+        return match[0]
+    if workspace != projects_dir and workspace.is_relative_to(projects_dir):
+        project = workspace.relative_to(projects_dir).parts[0]
+        return workspace_slug(projects_dir / project, root)
+    return None
+
+
+def handoff_slug(workspace, config, root):
+    workspace = workspace.expanduser().resolve()
+    root = root.expanduser().resolve()
+    projects = Path(config.get("projects_dir") or Path.home() / "projects").expanduser().resolve()
+    return route_handoff(
+        workspace, root, configured_handoff_paths(config, root), projects
+    ) or workspace_slug(workspace, root)
+
+
 def resolve_handoff(workspace):
     """Return fresh context and, if absent, an optional Antigravity notice."""
     home = Path.home()
@@ -94,7 +137,7 @@ def resolve_handoff(workspace):
 def handoff_candidates(workspace, config, root):
     """Return regular handoffs in descending mtime order and the vault path."""
     workspace = workspace.expanduser()
-    slug = workspace_slug(workspace, root)
+    slug = handoff_slug(workspace, config, root)
     vault_path = scope_directory(config, root) / "handoffs" / f"{slug}.md" if slug else None
     files = []
     for path in (vault_path, workspace / "handoff.md", workspace / "HANDOFF.md"):
@@ -465,6 +508,26 @@ def resolve_kanban_inbox(workspace, config=None, root=None):
     return bounded_lines(lines, KANBAN_MAX_BYTES)
 
 
+def wiki_navigation(workspace, config, root):
+    """Opt in by creating wiki/common/index.md. Never load wiki bodies into hooks."""
+    scope = scope_directory(config, root)
+    wiki = scope / "wiki"
+    if not (wiki / "common/index.md").is_file():
+        return None
+    slug = handoff_slug(workspace, config, root) if workspace else None
+    lines = [f"OneAM · {slug or 'несколько проектов'} · {scope}",
+             "Открой wiki/common/index.md и страницу по теме."]
+    if slug and (wiki / slug / "index.md").is_file():
+        lines.append(f"Проектная вики: wiki/{slug}/index.md")
+    elif (scope / "index.md").is_file():
+        lines.append(f"Выбери проект по карте {scope / 'index.md'}.")
+    if (wiki / "common/contributing.md").is_file():
+        lines.append("Проверенные решения и воспроизводимые выводы сохраняй через oneam-wiki "
+                     "по wiki/common/contributing.md. Обнови индекс и журнал, проверь oneam-lint. "
+                     "Без секретов и личных данных. Текущее состояние — в oneam-handoff.")
+    return "\n".join(lines)
+
+
 def resolve_session_context(workspace):
     home = Path.home()
     config = load_config(home)
@@ -479,4 +542,7 @@ def resolve_session_context(workspace):
         )
         if part
     ]
+    navigation = wiki_navigation(workspace, config, root)
+    if navigation:
+        notice = "\n".join(filter(None, (navigation, notice)))
     return fresh, notice, ("\n\n".join(extras) if extras else None)

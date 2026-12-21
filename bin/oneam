@@ -26,7 +26,7 @@ sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "adapters"))
 from handoff import (
     DEFAULT_MAX_AGE_DAYS, DEFAULT_MAX_BYTES, SECONDS_PER_DAY, config_root,
-    handoff_candidates, handoff_drift, load_config, positive_int, read_config,
+    handoff_candidates, handoff_drift, handoff_slug, load_config, positive_int, read_config,
     resolve_session_context, scope_directory, workspace_slug,
 )
 try:
@@ -130,9 +130,10 @@ def context(args):
     fresh, notice, issues = resolve_session_context(workspace)
     if args.json:
         home = Path.home()
-        root = config_root(load_config(home), home)
+        config = load_config(home)
+        root = config_root(config, home)
         print(json.dumps({
-            "workspace": str(workspace), "slug": workspace_slug(workspace, root),
+            "workspace": str(workspace), "slug": handoff_slug(workspace, config, root),
             "handoff": fresh, "notice": notice, "issues": issues,
         }, ensure_ascii=False))
     else:
@@ -210,6 +211,10 @@ def contract_and_pending_checks(home):
                 pending_path,
                 max_age_hours=PENDING_ARCHIVE_MAX_AGE_HOURS,
             )
+            if load_config(home).get("antigravity_local_only") is True:
+                original_total = total
+                stale, total = stale_pending_archive_entries(pending_path, exclude_adapter="antigravity")
+                yield "OK", f"Antigravity: локальный режим, RPC и архивация отключены, отложено {original_total - total}"
             if stale > 0:
                 yield (
                     "WARN",
@@ -281,11 +286,17 @@ def resolve_project(project, config, root, home):
         target = Path(project).expanduser()
         if not target.exists():
             matches = set()
+            named = set()
             projects = ((path.name, path) for path in project_directories(config, home))
             for name, path in (*projects, *configured_contours(config)):
+                key = handoff_slug(path, config, root)
+                if project.casefold() == key:
+                    named.add(path.resolve())
                 aliases = (name.casefold(), path.name.casefold(), workspace_slug(path, root))
                 if project.casefold() in aliases:
                     matches.add(path.resolve())
+            if named:
+                matches = {p for p in named if p.name.casefold() == project.casefold()} or named
             if len(matches) > 1:
                 raise ValueError(f"найдено несколько проектов «{project}», укажите путь")
             if matches:

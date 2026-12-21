@@ -146,12 +146,64 @@ def cmd_handoff_adapters(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_owner(args):
+    """Read the current revision, or publish a prepared owner handoff conditionally."""
+    import hashlib
+    import time
+    from .core import (
+        _lane, _lane_target, _publish_lanes, _read_buffer,
+        append_session_log, load_auto_config, resolve_handoff_target,
+        resolve_session_slug, write_project_handoff,
+    )
+    from .models import IdleSession
+
+    cfg = load_auto_config()
+    sess = IdleSession("manual", "manual-" + args.owner, str(Path.cwd()), time.time())
+    slug = resolve_session_slug(sess, cfg)
+    if not slug or args.owner not in cfg.lanes.get(slug, ()):
+        print("Для этой папки и исполнителя нет отдельной сводки.", file=sys.stderr)
+        return 2
+    actual = _lane(cfg, slug, sess)
+    if actual != "project" and actual != args.owner:
+        print("Рабочее дерево другого исполнителя.", file=sys.stderr)
+        return 2
+    shared = resolve_handoff_target(cfg, slug)
+    target = _lane_target(shared, args.owner)
+    try:
+        old = _read_buffer(target)
+        revision = hashlib.sha256(old.encode()).hexdigest() if old is not None else "new"
+        if args.file is None:
+            print(json.dumps({"path": str(target.path), "revision": revision}, ensure_ascii=False))
+            return 0
+        if args.revision != revision:
+            print("Перечитайте текущую версию и укажите её --revision.", file=sys.stderr)
+            return 1
+        text = args.file.read_text(encoding="utf-8-sig")
+        size = write_project_handoff(target, text, max_bytes=cfg.max_bytes,
+                                     latest_activity=sess.updated_at, expected=old,
+                                     publish=lambda: _publish_lanes(cfg, shared))
+        if not size:
+            raise ValueError("Поздняя версия сохранена только в архиве.")
+        append_session_log(target, [(None, sess)], text, owner=args.owner)
+        print(f"{target.path} ({size} bytes)")
+        return 0
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+
 def register_handoff_subparser(subparsers: argparse._SubParsersAction) -> None:
     handoff_parser = subparsers.add_parser(
         "handoff",
         help="кросс-агентный авто-хэндофф и архивация холодных сессий",
     )
     handoff_sub = handoff_parser.add_subparsers(dest="handoff_command", required=True)
+
+    owner = handoff_sub.add_parser("owner", help="проверить версию или записать сводку исполнителя")
+    owner.add_argument("owner")
+    owner.add_argument("--file", type=Path)
+    owner.add_argument("--revision")
+    owner.set_defaults(run=cmd_owner)
 
     auto_parser = handoff_sub.add_parser(
         "auto",

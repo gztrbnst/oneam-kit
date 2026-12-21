@@ -18,7 +18,9 @@ if str(REPO) not in sys.path:
 from handoff_auto.adapters import AntigravityAdapter, CodexAdapter, register_adapter
 from handoff_auto.adapters.antigravity import parse_workspace_uris
 from handoff_auto.core import (
+    HandoffTarget,
     IncompleteHandoffError,
+    write_project_handoff,
     fit_handoff_to_budget,
     make_rig_generator,
     read_pending_archive,
@@ -123,6 +125,142 @@ def _create_agy_summaries_db(
 
 
 class HandoffAutoTests(unittest.TestCase):
+    def test_same_day_handoff_uses_activity_not_generation_time(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            current = root / "demo.md"
+            target = HandoffTarget("demo", current, root / "archive", "demo-")
+            archive = root / "archive/demo-2024-01-01.md"
+            stamp = 1704110400.25  # 2024-01-01 12:00:00.250 UTC
+
+            def write(label, ts):
+                text = ("# Handoff: demo\n## Дата/ветка\n- 2024-01-01 main\n"
+                        f"## Состояние сейчас\n- {label}\n## Принятые решения\n- Done\n"
+                        "## В работе\n- Test\n## Ограничения/нельзя\n- None\n## Следующий шаг\n- Release\n")
+                return write_project_handoff(target, text, max_bytes=8000, latest_activity=ts)
+
+            self.assertGreater(write("current", stamp), 0)
+            original = current.read_bytes()
+            self.assertEqual(write("delayed", stamp - 0.1), 0)
+            self.assertEqual(current.read_bytes(), original)
+            self.assertIn("delayed", archive.read_text(encoding="utf8"))
+            self.assertEqual(write("still older", stamp - 0.05), 0)
+            self.assertGreater(write("newer", stamp + 0.1), 0)
+            self.assertIn(b"newer", current.read_bytes())
+
+            # A user edit invalidates the activity marker. Legacy files also use mtime.
+            current.write_bytes(original.replace(b"current", b"manual"))
+            os.utime(current, (stamp + 60, stamp + 60))
+            self.assertEqual(write("before edit", stamp + 1), 0)
+            self.assertIn(b"manual", current.read_bytes())
+            marker = root / "demo.md.activity.json"
+            marker.write_bytes(b"{")
+            self.assertEqual(write("bad marker", stamp + 2), 0)
+            marker.unlink()
+            self.assertEqual(write("legacy", stamp + 3), 0)
+            self.assertGreater(write("after edit", stamp + 61), 0)
+
+            # A local date in the heading can already be tomorrow in UTC+3.
+            current.unlink()
+            before_midnight = stamp - 13 * 3600
+            self.assertGreater(write("local midnight", before_midnight), 0)
+            self.assertGreater(write("later", before_midnight + 1), 0)
+
+    def test_archived_codex_continuation_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            _, _, demo = _write_oneam_env(home)
+            path = home / "rollout.jsonl"
+            db = _create_codex_db(home / ".codex", [
+                (key, str(path), str(demo), 120, 1, "old title", 0, None)
+                for key in ("known", "unknown", "unchanged")
+            ])
+            with sqlite3.connect(db) as conn:
+                conn.execute("UPDATE threads SET archived_at = 110")
+                conn.execute("UPDATE threads SET archived_at = 120 WHERE id = 'unchanged'")
+            conn.close()
+            state = home / "state.json"
+            state.write_text(json.dumps({"codex:known": 100, "codex:unchanged": 100}), encoding="utf8")
+            adapter = CodexAdapter(home=home, env={})
+            seen = []
+
+            def message(ts, text, phase="final_answer"):
+                return json.dumps({"timestamp": ts, "type": "response_item", "payload": {
+                    "type": "message", "role": "assistant", "phase": phase, "content": text,
+                }}) + "\n"
+
+            def generate(*args):
+                seen.append(args[2])
+                return (f"# Handoff: demo\n## Дата/ветка\n- 2026-01-01 main Run {len(seen)}\n"
+                        "## Состояние сейчас\n- Тесты прошли\n## Принятые решения\n- Проверить\n"
+                        "## В работе\n- Проверка\n## Ограничения/нельзя\n- Нет\n## Следующий шаг\n- Релиз\n")
+
+            def run():
+                result = run_auto_handoff(home=home, adapters=[adapter], state_file=state,
+                                          apply=True, generator=generate, now=4000, env={})
+                self.assertEqual(result.errors, [])
+                return result.handed_off
+
+            path.write_text(message("1970-01-01T00:01:40.151Z", "previous") +
+                            message(None, "undated") + message(130, "future"), encoding="utf8")
+            self.assertEqual(run(), 0)
+            with path.open("a", encoding="utf8") as out:
+                out.write(message(111, "first result") + message(115, "progress" * 1500, "commentary")
+                          + message(120.9, "latest result"))
+            self.assertEqual(run(), 1)
+            self.assertEqual(run(), 0)
+            self.assertEqual(len(seen), 1)
+            self.assertIn("first result", seen[0])
+            self.assertIn("latest result", seen[0])
+            for excluded in ("previous", "undated", "future", "old title", "progress"):
+                self.assertNotIn(excluded, seen[0])
+            cursor = json.loads(state.read_text())
+            self.assertEqual(cursor["codex:known"], 120)
+            self.assertNotIn("codex:unknown", cursor)
+            self.assertEqual(cursor["codex:unchanged"], 100)
+            # Simulate the newer manual plan existing before timestamp tracking.
+            (home / "vault/personal/handoffs/demo.md.activity.json").unlink()
+            with sqlite3.connect(db) as conn:
+                self.assertEqual(conn.execute("SELECT archived_at FROM threads WHERE id='known'").fetchone(), (110,))
+                conn.execute("UPDATE threads SET updated_at=130 WHERE id='known'")
+                conn.execute("INSERT INTO threads (id, rollout_path, cwd, updated_at) VALUES (?, ?, ?, ?)",
+                             ("mixed", str(home / "mixed.jsonl"), str(demo), 131))
+                (home / "mixed.jsonl").write_text(message(131, "mixed result"), encoding="utf8")
+            conn.close()
+            self.assertEqual(run(), 1)
+            self.assertIn("mixed result", seen[1])
+            self.assertIn("future", seen[1])
+            # This continuation dates to 1970, the current plan to 2026.
+            archived = home / "vault/personal/archive/handoffs/demo-1970-01-01.md"
+            self.assertIn("Run 2", archived.read_text(encoding="utf8"))
+            current = home / "vault/personal/handoffs/demo.md"
+            self.assertIn("Run 1", current.read_text(encoding="utf8"))
+            self.assertFalse((home / "vault/personal/archive/handoffs/demo-2026-01-01.md").exists())
+            self.assertNotIn("latest result", seen[1])
+            with sqlite3.connect(db) as conn:
+                conn.execute("UPDATE threads SET archived=0, updated_at=140 WHERE id='known'")
+            conn.close()
+            with path.open("a", encoding="utf8") as out:
+                out.write(message(140, "reopened"))
+            self.assertEqual(run(), 1)
+            self.assertIn("reopened", seen[2])
+            self.assertNotIn("future", seen[2])
+
+            # A full batch must leave omitted threads for the next run.
+            path.write_text(message(150, "x" * 1400), encoding="utf8")
+            with sqlite3.connect(db) as conn:
+                for i in range(10):
+                    conn.execute("INSERT INTO threads (id, rollout_path, cwd, updated_at) VALUES (?, ?, ?, ?)",
+                                 (f"batch{i}", str(path), str(demo), 150 + i))
+            conn.close()
+            self.assertEqual(run(), 1)
+            cursor = json.loads(state.read_text())
+            for i in range(10):
+                self.assertEqual(f"codex:batch{i}" in cursor, f"batch{i}" in seen[-1])
+            self.assertEqual(run(), 1)
+            self.assertEqual(run(), 0)
+            self.assertEqual(sum("codex:batch" in key for key in json.loads(state.read_text())), 10)
+
     def test_merge_antigravity_and_codex_into_single_project_handoff(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
@@ -306,6 +444,7 @@ class HandoffAutoTests(unittest.TestCase):
             handoff_path.write_text("# Handoff: demo\n\n## Дата/ветка\n- 2026-12-10\nСтарая версия 1\n", encoding="utf-8")
 
             now = 1_800_000_000.0
+            os.utime(handoff_path, (now - 5000, now - 5000))
             rollout = home / ".codex/sessions/r.jsonl"
             rollout.parent.mkdir(parents=True, exist_ok=True)
             rollout.write_text(
@@ -352,6 +491,7 @@ class HandoffAutoTests(unittest.TestCase):
 
             # Second update on the same dated handoff appends to archive rather than overwriting
             handoff_path.write_text("# Handoff: demo\n\n## Дата/ветка\n- 2026-12-10\nСтарая версия 2\n", encoding="utf-8")
+            os.utime(handoff_path, (now - 3500, now - 3500))
             conn = sqlite3.connect(str(codex_db))
             try:
                 conn.execute("UPDATE threads SET updated_at = ? WHERE id = 't1'", (int(now - 3000),))
@@ -663,6 +803,23 @@ class HandoffAutoTests(unittest.TestCase):
             self.assertIn("# Лог сессий: demo", log_text)
             self.assertIn("antigravity:conv-idle-1", log_text)
             self.assertIn("LRU-кеш", log_text)
+
+            config = home / ".config/oneam/config.json"
+            data = json.loads(config.read_text(encoding="utf8"))
+            data["antigravity_local_only"] = True
+            config.write_text(json.dumps(data), encoding="utf8")
+            before = pending_file.read_bytes()
+            calls = []
+            local = AntigravityAdapter(home=home, rpc_caller=lambda *args: calls.append(args))
+            self.assertFalse(local.has_rpc())
+            result = run_auto_handoff(home=home, adapters=[local], apply=True, generator=fake_gen,
+                                      state_file=home / "local-state.json", pending_archive_file=pending_file, now=now)
+            self.assertEqual(result.errors, [])
+            self.assertEqual((result.handed_off, result.archived, result.deferred), (1, 0, 0))
+            prune = run_prune_pending_archives(home=home, adapters=[local], pending_archive_file=pending_file)
+            self.assertEqual(prune.items[0]["reason"], "local_only")
+            self.assertEqual(pending_file.read_bytes(), before)
+            self.assertEqual(calls, [])
 
     def test_handoff_prune_archives_idle_and_skips_reopened(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
