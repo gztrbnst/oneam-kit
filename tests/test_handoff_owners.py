@@ -168,7 +168,7 @@ class Owners(unittest.TestCase):
 
         original = core.atomic_write_text
         def fail_shared(path, text):
-            if path == self.shared:
+            if path.resolve() == self.shared.resolve():
                 raise OSError("shared write failed")
             original(path, text)
 
